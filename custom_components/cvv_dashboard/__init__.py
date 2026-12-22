@@ -54,7 +54,7 @@ from .const import (
     DOMAIN,
     UPDATE_MINUTES,
 )
-from .coordinator import CvvDashboardCoordinator
+from .coordinator import CvvDashboardCoordinator, _rimuovi_timer_422
 from .download import CvvDashboardDownloadView
 from .sensor import anno_effettivo, card_data
 from .talks import link_prenotato, messaggi_prenotato
@@ -78,6 +78,7 @@ SCHEMA_LEGGI = vol.Schema(
     {
         vol.Required("pub_id"): cv.string,
         vol.Optional("entry_id"): cv.string,
+        vol.Optional("anno"): vol.All(int, vol.Range(min=2000, max=2099)),
     }
 )
 SCHEMA_ISTANZA = vol.Schema(
@@ -147,6 +148,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         leggi(entry.data, CONF_ANNO),
         # le configurazioni salvate prima della scelta del server usano il predefinito
         server=leggi(entry.data, CONF_SERVER, BASE_HOST),
+        retry_scope=entry.entry_id,
     )
     # Primo refresh: se fallisce l'auth, HA mostra l'errore/avvia il reauth.
     await coordinator.async_config_entry_first_refresh()
@@ -388,7 +390,7 @@ async def _coordinatore_anno(
         username, password = base.api.credenziali
         voce = anni[chiave] = {
             "coord": CvvDashboardCoordinator(
-                hass, username, password, anno, condiviso=base
+                hass, username, password, anno, condiviso=base, retry_scope=entry_id
             ),
             "ts": None,
             "errore": None,
@@ -618,6 +620,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        _rimuovi_timer_422(hass, entry.entry_id)
         anni = hass.data[DOMAIN].get("_anni", {})
         for chiave in [k for k in anni if k.startswith(f"{entry.entry_id}:")]:
             anni.pop(chiave, None)
@@ -626,3 +629,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass.services.async_remove(DOMAIN, servizio)
         await _aggiorna_pannello(hass, escludi=entry.entry_id)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Rimuove i dati temporanei se l'entry viene eliminata."""
+    _rimuovi_timer_422(hass, entry.entry_id)

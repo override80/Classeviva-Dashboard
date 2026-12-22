@@ -371,6 +371,7 @@ const STILE = `
   button.riga-colloquio { cursor: pointer; }  .riga-colloquio .data, .riga-colloquio .ora { font-size: .82rem; font-variant-numeric: tabular-nums; }
   .riga-colloquio .tit { flex: 1; min-width: 120px; }
   .riga-colloquio .stato-colloquio { margin-left: auto; text-align: right; white-space: nowrap; }
+  .avviso-colloqui, .avviso-dati { color: var(--warning-color, #b26a00); font-weight: 600; padding: 6px 0; }
   .colloquio.prenotato .stato-colloquio { color: var(--success-color, #2e7d32); font-weight: 700; }
   .colloquio .dettagli { font-size: .85rem; margin-top: 6px; padding-left: 8px;
                          color: var(--secondary-text-color); }
@@ -589,6 +590,7 @@ class CvvDashboardCard extends HTMLElement {
     this._richiesta = null;
     this._annoUtente = null;
     this._anniServer = [];
+    this._anniConfermati = false;
     this._anniMenu = [];
   }
 
@@ -606,6 +608,8 @@ class CvvDashboardCard extends HTMLElement {
     this._richiesta = null;
     this._nome = "";
     this._anniServer = [];
+    this._anniConfermati = false;
+    this._sensoreElenco = null;
     this._annoUtente = this._config.selettore_anno === false ? null : leggiAnnoSalvato(this._chiaveAnno());
     // Un hass arrivato prima della configurazione si rielabora con la configurazione nuova.
     if (this._hass) this.hass = this._hass;
@@ -613,7 +617,10 @@ class CvvDashboardCard extends HTMLElement {
 
   _chiaveAnno() {
     const c = this._config || {};
-    return String(c.chiave_anno || c.account || c.studente || "tutti").toLowerCase();
+    // One saved year for each student: "chiave_anno" alone never joins two students.
+    const studente = c.account || c.studente || c.voti;
+    const chiave = c.chiave_anno && studente ? `${c.chiave_anno}:${studente}` : c.chiave_anno || studente || "tutti";
+    return String(chiave).toLowerCase();
   }
 
   getCardSize() {
@@ -662,14 +669,16 @@ class CvvDashboardCard extends HTMLElement {
       this._datiEntita = null;
       this._mostraMessaggio(this._config.voti
         ? `Il sensore Voti configurato non appartiene all'anno ${annoEtichetta(scelto.anno)}. Configura il sensore Voti di quell'anno nella card.`
-        : `Anno scolastico ${annoEtichetta(scelto.anno)} non configurato in CVV Dashboard. Aggiungi l'anno nelle opzioni dell'integrazione.`);
+        : `Anno scolastico ${annoEtichetta(scelto.anno)} non configurato in CVV Dashboard. Aggiungi l'anno nelle opzioni dell'integrazione.`, true);
       return;
     }
 
     this._entitaCard = scelto.entity.entity_id;
     // year of the displayed data, sent with the link request when it is not the configured one
     this._annoLink = scelto.remoto ? scelto.anno : null;
-    const impronta = `${scelto.entity.entity_id}:${scelto.anno}:${scelto.remoto ? "r" : "i"}:${this._improntaStati(scelto.entity)}`;
+    const impronta = scelto.daConfermare
+      ? `conferma:${scelto.entity.entity_id}:${scelto.anno}`
+      : `${scelto.entity.entity_id}:${scelto.anno}:${scelto.remoto ? "r" : "i"}:${this._improntaStati(scelto.entity)}`;
     if (impronta === this._impronta || impronta === this._richiesta) return;
     this._impronta = impronta;
     this._richiesta = impronta;
@@ -683,7 +692,9 @@ class CvvDashboardCard extends HTMLElement {
       chiamata = Promise.resolve(hass.callWS({
         type: "cvv_dashboard/card_data",
         entity_id: scelto.entity.entity_id,
-        ...(scelto.remoto ? { anno: scelto.anno } : {}),
+        // sempre: il server non deve rispondere con un altro anno scolastico.
+        // The check of a saved year sends no year: it only reads the list of years.
+        ...(scelto.daConfermare ? {} : { anno: scelto.anno }),
       }));
     } catch (err) {
       chiamata = Promise.reject(err);
@@ -694,6 +705,14 @@ class CvvDashboardCard extends HTMLElement {
       this._nome = risposta.nome || "";
       this._anno = risposta.anno;
       this._anniServer = Array.isArray(risposta.anni) ? risposta.anni.filter(Number.isInteger) : [];
+      this._anniConfermati = true;
+      // The next request about a year without a sensor uses the account of this list.
+      this._sensoreElenco = scelto.entity.entity_id;
+      if (scelto.daConfermare) {
+        this._impronta = null;
+        this.hass = this._hass;
+        return;
+      }
       this._datiEntita = { ...(risposta.entita || {}) };
       const esplicite = this._entita();
       for (const chiave of Object.keys(esplicite)) {
@@ -733,7 +752,7 @@ class CvvDashboardCard extends HTMLElement {
       }
       this._impronta = null;
       console.error("cvv-dashboard-card: impossibile caricare i dati dell'anno", err);
-      this._mostraMessaggio("Dati dell'anno non disponibili. Verifica l'integrazione CVV Dashboard e riprova.");
+      this._mostraMessaggio("Dati dell'anno non disponibili. Verifica l'integrazione CVV Dashboard e riprova.", true);
     });
   }
 
@@ -787,17 +806,25 @@ class CvvDashboardCard extends HTMLElement {
     if (!istanze.length) return null;
     const elenco = this._elencoAnni();
     this._anniMenu = elenco;
+    const salvato = this._annoUtente;
+    if (config.selettore_anno !== false && typeof salvato === "number" &&
+        !istanze.some((item) => item.anno === salvato)) {
+      // A saved year without a sensor is used only after the list of this student confirms it.
+      if (!this._anniConfermati && !this._anniServer.length) {
+        const entity = this._sensoreVoti();
+        return entity ? { entity, anno: salvato, daConfermare: true } : { anno: salvato, nonDisponibile: true };
+      }
+      // The stored value stays: a later list can contain the year again.
+      if (!elenco.some((item) => item.anno === salvato)) this._annoUtente = ANNO_AUTO;
+    }
     const target = this._annoRichiesto(elenco);
     const daIstanza = target !== null && istanze.some((item) => item.anno === target);
     const nelRegistro = target !== null && elenco.some((item) => item.anno === target);
-    // Anno scelto dall'utente ma elenco del registro non ancora noto: si prova lo stesso,
-    // e' il server a dire se l'anno esiste.
-    // Same for the configured starting year, also when the menu is off. The server validates it.
-    const sceltaUtente = config.selettore_anno !== false && this._annoUtente === target;
+    // Configured starting year and list of the register not known yet: the request is sent,
+    // also when the menu is off. The server validates it.
     const annoFisso = target !== null && target === annoInizio(config.anno_scolastico) &&
       (config.selettore_anno === false || this._annoUtente === null);
-    const provaRemota = target !== null && !nelRegistro && (sceltaUtente || annoFisso) &&
-      this._anniServer.length === 0;
+    const provaRemota = !nelRegistro && annoFisso && this._anniServer.length === 0;
     if (target !== null && !daIstanza && !nelRegistro && !provaRemota) {
       return { anno: target, nonDisponibile: true };
     }
@@ -817,15 +844,22 @@ class CvvDashboardCard extends HTMLElement {
       }
     } else {
       // Anno senza istanza: serve un sensore Voti qualsiasi dello stesso account.
-      entity = config.voti ? stati[config.voti] : null;
-      if (!entity) {
-        const id = Object.keys(stati).find((chiave) =>
-          chiave.startsWith("sensor.") && chiave.includes("cvv_dashboard") && chiave.includes("voti") &&
-          stessoStudente(chiave, filtro));
-        entity = id ? stati[id] : null;
-      }
+      entity = this._sensoreVoti();
     }
     return entity ? { entity, anno, remoto } : { anno, nonDisponibile: true };
+  }
+
+  /** Grades sensor of this card, for a request about a year without its own sensor. */
+  _sensoreVoti() {
+    const config = this._config || {};
+    const stati = this._hass.states;
+    if (config.voti && stati[config.voti]) return stati[config.voti];
+    if (this._sensoreElenco && stati[this._sensoreElenco]) return stati[this._sensoreElenco];
+    const filtro = String(config.account || config.studente || "").toLowerCase();
+    const id = Object.keys(stati).find((chiave) =>
+      chiave.startsWith("sensor.") && chiave.includes("cvv_dashboard") && chiave.includes("voti") &&
+      stessoStudente(chiave, filtro));
+    return id ? stati[id] : null;
   }
 
   /** Menu a tendina dell'anno, vuoto se c'e' un solo anno o se e' disattivato. */
@@ -833,7 +867,7 @@ class CvvDashboardCard extends HTMLElement {
     // L'elenco si ricalcola a ogni disegno: la risposta del server porta anni nuovi
     // dopo che la card ha gia' scelto cosa mostrare.
     this._anniMenu = this._elencoAnni();
-    if (this._config.selettore_anno === false || this._anniMenu.length < 2) return "";
+    if (this._config.selettore_anno === false || !this._anniMenu.length) return "";
     const oggi = annoDelGiorno();
     const automatico = this._annoAutomatico(this._anniMenu);
     // Senza scelta dell'utente il menu mostra l'anno che la card usa davvero.
@@ -841,12 +875,15 @@ class CvvDashboardCard extends HTMLElement {
     const scelto = this._annoUtente === ANNO_AUTO || (this._annoUtente === null && fisso === null)
       ? "auto"
       : String(this._annoUtente === null ? fisso : this._annoUtente);
+    const mancante = scelto !== "auto" && !this._anniMenu.some((x) => String(x.anno) === scelto);
+    // One year needs no menu, unless the card shows another year: the menu is the way back.
+    if (this._anniMenu.length < 2 && !mancante) return "";
     const voci = [
       `<option value="auto" ${scelto === "auto" ? "selected" : ""}>Automatico (${automatico !== null ? annoEtichetta(automatico) : "-"})</option>`,
       ...this._anniMenu.map(({ anno, etichetta }) =>
         `<option value="${anno}" ${scelto === String(anno) ? "selected" : ""}>${etichetta}${anno === oggi ? " · in corso" : ""}</option>`),
     ];
-    if (scelto !== "auto" && !this._anniMenu.some((x) => String(x.anno) === scelto)) {
+    if (mancante) {
       voci.push(`<option value="${scelto}" selected>${annoEtichetta(Number(scelto))}</option>`);
     }
     return `<select class="selanno" aria-label="Anno scolastico">${voci.join("")}</select>`;
@@ -1050,13 +1087,7 @@ class CvvDashboardCard extends HTMLElement {
             azione === "testi" ? "carica_testi_bacheca" : "aggiorna",
             bersaglio
           );
-          if (bersaglio.anno !== undefined && this._annoLink === bersaglio.anno) {
-            // un anno caricato su richiesta non ha sensori: nessun cambio di stato
-            // avvisa la card, quindi i dati si richiedono qui
-            this._impronta = null;
-            this._richiesta = null;
-            this.hass = this._hass;
-          }
+          this._ricaricaAnno(bersaglio);
         } catch (err) {
           esito = "Errore.";
           console.error("cvv-dashboard-card:", err);
@@ -1078,15 +1109,13 @@ class CvvDashboardCard extends HTMLElement {
         // ridisegna prima che la risposta arrivi; la comunicazione, ormai letta,
         // non deve sparire dal filtro "solo da leggere" prima di poterla leggere
         this._aperteOra.add(String(b.dataset.leggi));
+        const bersaglio = bersaglioAzione(b.dataset.entry);
         try {
           // returnResponse: il testo torna qui e viene mostrato subito
           const esito = await this._hass.callService(
             "cvv_dashboard",
             "leggi_comunicazione",
-            {
-              pub_id: String(b.dataset.leggi),
-              ...(b.dataset.entry ? { entry_id: b.dataset.entry } : {}),
-            },
+            { pub_id: String(b.dataset.leggi), ...bersaglio },
             undefined,
             false,
             true
@@ -1104,11 +1133,20 @@ class CvvDashboardCard extends HTMLElement {
             const ricco = this._comunicazioneHtml(testo, this._paginaServer(ent.bacheca));
             if (ricco) div.innerHTML = ricco.html;
             else div.textContent = testo;
-            box.insertBefore(div, b);
+            // un testo già caricato va sostituito, con il suo «Leggi tutto»
+            const anteprima = box.querySelector(".testo");
+            if (anteprima) {
+              const espandi = box.querySelector("[data-espandi]");
+              if (espandi) espandi.remove();
+              anteprima.replaceWith(div);
+            } else box.insertBefore(div, b);
+            b.remove();
+          } else if (box && box.querySelector(".testo")) {
             b.remove();
           } else {
             b.textContent = "Nessun testo.";
           }
+          this._ricaricaAnno(bersaglio);
         } catch (err) {
           console.error("cvv-dashboard-card:", err);
           this._aperteOra.delete(String(b.dataset.leggi));
@@ -1117,6 +1155,16 @@ class CvvDashboardCard extends HTMLElement {
         }
       })
     );
+  }
+
+  /** Dopo un servizio, richiede di nuovo i dati dell'anno caricato su richiesta. */
+  _ricaricaAnno(bersaglio) {
+    // un anno caricato su richiesta non ha sensori: nessun cambio di stato
+    // avvisa la card, quindi i dati si richiedono qui
+    if (bersaglio.anno === undefined || this._annoLink !== bersaglio.anno) return;
+    this._impronta = null;
+    this._richiesta = null;
+    this.hass = this._hass;
   }
 
   /** Finestra con tutti i voti di una materia. */
@@ -1385,16 +1433,28 @@ class CvvDashboardCard extends HTMLElement {
 
   _vistaBacheca(ent) {
     const items = this._attr(ent.bacheca, "items", []) || [];
-    if (!items.length) return `<div class="vuoto">Nessuna comunicazione.</div>`;
-    const totale = this._attr(ent.bacheca, "totale", items.length);
     // the config entry of the student that owns these notices
     const entryId = this._attr(ent.bacheca, "entry_id", "") || "";
+    const aggiorna = `<button class="chip" data-azione="aggiorna" data-entry="${this._esc(entryId)}" title="Rileggi subito i dati da ClasseViva">↻ Aggiorna</button>`;
+    // a failed read or a missing sensor never counts as a confirmed empty list
+    const errore = this._attr(ent.bacheca, "stato_dati", "ok") === "errore";
+    if (!items.length) {
+      const nonDisponibile = errore || !ent.bacheca || ent.bacheca.state === "unavailable";
+      // without the entry the action would update every account
+      const barraVuota = entryId ? `<div class="barra-azioni">${aggiorna}</div>` : "";
+      const messaggio = nonDisponibile ? "Comunicazioni non disponibili." : "Nessuna comunicazione.";
+      return `${barraVuota}<div class="vuoto">${messaggio}</div>`;
+    }
+    const avviso = errore
+      ? `<div class="avviso">Aggiornamento non riuscito: questi dati possono non essere aggiornati.</div>`
+      : "";
+    const totale = this._attr(ent.bacheca, "totale", items.length);
     const daLeggere = items.filter((c) => !c.letto).length;
     // il portale restituisce il testo solo delle comunicazioni ancora in corso:
     // per quelle in archivio l'unica via è "Apri", che le segna come lette
     const senzaTesto = items.filter((c) => !c.testo && c.attiva).length;
 
-    const barra = `<div class="barra-azioni">
+    const barra = `${avviso}<div class="barra-azioni">
       <button class="chip ${this._soloNonLette ? "acceso" : ""}" data-filtro="nonlette">
         Solo da leggere${daLeggere ? ` (${daLeggere})` : ""}
       </button>
@@ -1405,7 +1465,7 @@ class CvvDashboardCard extends HTMLElement {
              </button>`
           : ""
       }
-      <button class="chip" data-azione="aggiorna" data-entry="${this._esc(entryId)}" title="Rileggi subito i dati da ClasseViva">↻ Aggiorna</button>
+      ${aggiorna}
     </div>`;
 
     const riga = (c, i) => {
@@ -1430,7 +1490,8 @@ class CvvDashboardCard extends HTMLElement {
             ? `<div class="testo" data-corto="${this._esc(corto)}" data-lungo="${this._esc(
                 testo
               )}"${ricco ? ` data-html="${this._esc(ricco.html)}"` : ""}>${
-                aperto && ricco ? ricco.html : this._esc(aperto ? testo : corto)
+                // un testo breve e completo tiene i link anche senza espansione
+                ricco && (aperto || !lungo) ? ricco.html : this._esc(aperto ? testo : corto)
               }</div>`
             : ""
         }
@@ -1442,12 +1503,12 @@ class CvvDashboardCard extends HTMLElement {
             : ""
         }
         ${
-          !testo && !c.letto
+          !c.letto
             ? `<button class="apri" data-entry="${this._esc(
                 entryId
-              )}" data-leggi="${this._esc(
-                c.pub_id
-              )}">Apri (la segna come letta)</button>`
+              )}" data-leggi="${this._esc(c.pub_id)}">${
+                testo ? "Segna come letta" : "Apri (la segna come letta)"
+              }</button>`
             : ""
         }
         ${(c.allegati || [])
@@ -1817,6 +1878,8 @@ class CvvDashboardCard extends HTMLElement {
         (a.data ? 0 : 1) - (b.data ? 0 : 1) ||
         `${a.data || ""} ${a.ora_inizio || ""}`.localeCompare(`${b.data || ""} ${b.ora_inizio || ""}`)
       );
+    // saved rows stay visible after a failed read, but they are not current
+    const vecchi = stato === "errore" || stato === "errore_dati";
     if (!items.length) {
       if (!ent.colloqui || stato === "errore")
         return `<div class="vuoto">Colloqui non disponibili.</div>`;
@@ -1843,7 +1906,7 @@ class CvvDashboardCard extends HTMLElement {
           ["Orario", ora], ["Luogo", c.aula], ["Modalità", modo],
         ].filter(([, v]) => v);
         const parziale = c.dati === "parziali";
-        const stato = `<span class="stato-colloquio">Prenotato${parziale ? " (dati parziali)" : ""}</span>`;
+        const stato = `<span class="stato-colloquio">Prenotato${parziale ? " (dati parziali)" : ""}${vecchi ? " (non aggiornato)" : ""}</span>`;
         const stile = `style="--ritardo:${Math.min(i * 0.04, 0.4)}s"`;
         const titolo = [c.docente, c.materia].filter(Boolean).join(" – ");
         const chiave = this._esc(c.id || `n${i}`);
@@ -1861,12 +1924,18 @@ class CvvDashboardCard extends HTMLElement {
       const corpo = `<span class="data">${this._esc(giorno)}</span>
           <span class="ora">${this._esc(ora)}</span>
           <span class="tit">${this._esc([c.docente, c.materia].filter(Boolean).join(" – "))}</span>
-          <span class="stato-colloquio">Disponibile</span>`;
+          <span class="stato-colloquio">${vecchi ? "Non aggiornato" : "Disponibile"}</span>`;
       // sola lettura: il bottone apre la pagina ufficiale nel browser, nessuna scrittura
       return `<div class="colloquio" style="--ritardo:${Math.min(i * 0.04, 0.4)}s">
         <button class="riga-colloquio" data-apri-colloquio="${this._esc(this._linkColloqui(c.link, this._paginaServer(ent.colloqui)))}">${corpo}</button></div>`;
     };
-    return items.map(riga).join("");
+    const causa = stato === "errore_dati"
+      ? "Errore dati: la risposta dei colloqui non è riconosciuta."
+      : "Aggiornamento non riuscito.";
+    const avviso = vecchi
+      ? `<div class="avviso-colloqui" role="status">${causa} Questi dati possono non essere aggiornati.</div>`
+      : "";
+    return avviso + items.map(riga).join("");
   }
 
   // ---------------------------------------------------------------- agenda
@@ -1874,8 +1943,9 @@ class CvvDashboardCard extends HTMLElement {
   _vistaAgenda(ent, soloCompiti = false) {
     const agenda = this._attr(ent.agenda, "items", []) || [];
     const compitiCard = this._attr(ent.compiti, "items", null);
-    const erroreCompiti = soloCompiti && this._attr(ent.compiti, "stato_dati") === "errore";
-    const erroreAgenda = !soloCompiti && this._attr(ent.agenda, "stato_dati") === "errore";
+    // a failed read or an unavailable sensor never counts as current data
+    const fonte = soloCompiti && Array.isArray(compitiCard) ? ent.compiti : ent.agenda;
+    const errore = this._attr(fonte, "stato_dati") === "errore" || !!(fonte && fonte.state === "unavailable");
     // Agenda: only today and later days, in ascending order. The date is read
     // at each render, so it is always the current local date. A school year that
     // is already over keeps all its days.
@@ -1894,10 +1964,8 @@ class CvvDashboardCard extends HTMLElement {
       ? compiti.filter((e) => (e.inizio || "").slice(0, 10) >= oggi)
       : agenda.filter((e) => annoPassato || (e.inizio || "").slice(0, 10) >= oggi);
     if (!items.length) {
-      const testo = erroreCompiti
-        ? "Compiti non disponibili. Verifica la connessione al portale ClasseViva."
-        : erroreAgenda
-          ? "Agenda non disponibile. Verifica la connessione al portale ClasseViva."
+      const testo = errore
+        ? `${soloCompiti ? "Compiti non disponibili" : "Agenda non disponibile"}. Verifica la connessione al portale ClasseViva.`
         : soloCompiti
           ? "Nessun compito con scadenza da oggi in poi."
           : "Nessun evento in agenda.";
@@ -1917,7 +1985,11 @@ class CvvDashboardCard extends HTMLElement {
 
     const giorni = Object.keys(perGiorno).sort();
 
-    return giorni
+    const avviso = errore
+      ? `<div class="avviso-dati" role="status">Aggiornamento non riuscito: questi dati possono non essere aggiornati.</div>`
+      : "";
+
+    return avviso + giorni
       .map((g, i) => {
         const d = new Date(g + "T00:00:00");
         const etichetta = isNaN(d)

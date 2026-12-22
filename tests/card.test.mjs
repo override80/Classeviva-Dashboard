@@ -384,6 +384,114 @@ test("the noticeboard actions carry the entry and the year of the displayed noti
   assert.deepEqual({ ...bersaglio("") }, {});
 });
 
+function vistaBacheca(attributes, state = "0") {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({});
+  return card._vistaBacheca({ bacheca: { state, attributes: { entry_id: "entry_a", ...attributes } } });
+}
+
+test("a valid empty noticeboard answer shows the empty state", () => {
+  const html = vistaBacheca({ items: [], stato_dati: "ok" });
+  assert.match(html, /Nessuna comunicazione\./);
+  assert.match(html, /data-azione="aggiorna" data-entry="entry_a"/);
+  assert.doesNotMatch(html, /non disponibili|Aggiornamento non riuscito/);
+});
+
+test("a failed first noticeboard read does not show an empty state", () => {
+  const html = vistaBacheca({ items: [], stato_dati: "errore" });
+  assert.match(html, /Comunicazioni non disponibili\./);
+  assert.doesNotMatch(html, /Nessuna comunicazione/);
+  assert.match(html, /data-azione="aggiorna" data-entry="entry_a"/);
+});
+
+test("an unavailable noticeboard sensor shows no empty state and no action", () => {
+  const html = vistaBacheca({ entry_id: undefined }, "unavailable");
+  assert.match(html, /Comunicazioni non disponibili\./);
+  assert.doesNotMatch(html, /Nessuna comunicazione|data-azione/);
+});
+
+test("an old noticeboard list is marked until a later valid answer", () => {
+  const items = [{ pub_id: "1", titolo: "T", letto: true, testo: "x" }];
+  const vecchio = vistaBacheca({ items, stato_dati: "errore" });
+  assert.match(vecchio, /Aggiornamento non riuscito/);
+  assert.match(vecchio, /data-azione="aggiorna" data-entry="entry_a"/);
+  assert.match(vecchio, /class="com /);
+  assert.doesNotMatch(vistaBacheca({ items, stato_dati: "ok" }), /Aggiornamento non riuscito|non disponibili/);
+});
+
+test("an unread notice has a read action with and without its text", () => {
+  for (const [testo, etichetta] of [["", "Apri \\(la segna come letta\\)"], ["x", "Segna come letta"]]) {
+    const html = vistaBacheca({ items: [{ pub_id: "7", titolo: "T", letto: false, testo }] });
+    assert.match(html, new RegExp(`data-entry="entry_a" data-leggi="7">${etichetta}</button>`));
+  }
+});
+
+test("a read notice has no read action", () => {
+  for (const testo of ["", "x"]) {
+    const html = vistaBacheca({ items: [{ pub_id: "7", titolo: "T", letto: true, testo }] });
+    assert.doesNotMatch(html, /data-leggi/);
+  }
+});
+
+/** A notice box with loaded text, its expand button and its read button. */
+function riquadroConTesto() {
+  const rimossi = [];
+  const elemento = (nome) => ({ remove: () => rimossi.push(nome) });
+  const anteprima = { replaceWith(nuovo) { this.nuovo = nuovo; } };
+  const parti = {
+    ".testo": anteprima,
+    "[data-espandi]": elemento("espandi"),
+    ".tag.nuovo": elemento("tag"),
+  };
+  const box = {
+    classList: { remove: (classe) => rimossi.push(classe) },
+    querySelector: (s) => parti[s] || null,
+  };
+  return { box, anteprima, rimossi };
+}
+
+test("the read action replaces the loaded text of a notice", async () => {
+  const { box, anteprima, rimossi } = riquadroConTesto();
+  await clicApri({ anno: 2026, box });
+  assert.equal(anteprima.nuovo.textContent, "testo");
+  assert.deepEqual(rimossi, ["nuova", "tag", "espandi", "leggi"]);
+});
+
+test("a failed read action keeps a notice with loaded text unread", async () => {
+  const { box, anteprima, rimossi } = riquadroConTesto();
+  const { pulsante } = await clicApri({
+    anno: 2026, box, servizio: () => Promise.reject(new Error("uncertain")),
+  });
+  assert.deepEqual(rimossi, []);
+  assert.equal(anteprima.nuovo, undefined);
+  assert.equal(pulsante.textContent, "Errore.");
+  assert.equal(pulsante.disabled, false);
+});
+
+test("the expand button of a notice calls no service", () => {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({ vista: "bacheca" });
+  const pulsante = {
+    dataset: { espandi: "7" },
+    closest: () => ({ querySelector: () => ({ dataset: { corto: "a…", lungo: "abc" } }) }),
+    addEventListener(tipo, funzione) { this.clic = funzione; },
+  };
+  card.shadowRoot.querySelectorAll = (s) => (s === "[data-espandi]" ? [pulsante] : []);
+  const servizi = [];
+  const hass = hassCon(() => Promise.resolve(RISPOSTA));
+  hass.callService = (...dati) => servizi.push(dati);
+  card.hass = hass;
+  return new Promise((r) => setImmediate(r)).then(() => {
+    pulsante.clic();
+    assert.equal(pulsante.textContent, "Riduci");
+    assert.deepEqual(servizi, []);
+  });
+});
+
 /** Clicks one noticeboard button on the given year. Gives the calls that follow the click. */
 async function clicBacheca({ anno, azione = "aggiorna", servizio = () => Promise.resolve() }) {
   const { contesto, definiti } = nuovoContesto();
@@ -410,10 +518,12 @@ async function clicBacheca({ anno, azione = "aggiorna", servizio = () => Promise
   card.setConfig({ vista: "bacheca" });
   card.hass = hass;
   await new Promise((r) => setImmediate(r));
-  assert.equal(richieste.length, 1);
+  // a saved year without a sensor first reads the list of years
+  const prima = richieste.length;
+  assert.equal(prima, anno === 2026 ? 1 : 2);
   await pulsante.clic();
   await new Promise((r) => setImmediate(r));
-  return { servizi, richieste: richieste.slice(1), pulsante };
+  return { servizi, richieste: richieste.slice(prima), pulsante };
 }
 
 test("a noticeboard action on an on-demand year loads the data of that year again", async () => {
@@ -450,6 +560,63 @@ test("a noticeboard action does not load its year again after a change of the ye
     },
   });
   assert.deepEqual(richieste.map((m) => m.anno), [2024]);
+});
+
+/** Clicks the button that opens notice "7". Gives the calls that follow the click. */
+async function clicApri({ anno, servizio, box = null }) {
+  const { contesto, definiti } = nuovoContesto();
+  contesto.localStorage.getItem = () => String(anno);
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  const pulsante = {
+    dataset: { leggi: "7", entry: anno === 2026 ? "entry_a" : `entry_a:${anno}` },
+    textContent: "",
+    closest: () => box,
+    remove: () => box.classList.remove("leggi"),
+    addEventListener(tipo, funzione) { this.clic = funzione; },
+  };
+  card.shadowRoot.querySelectorAll = (s) => (s === "[data-leggi]" ? [pulsante] : []);
+  const richieste = [];
+  const servizi = [];
+  const hass = hassCon((msg) => {
+    richieste.push({ ...msg });
+    return Promise.resolve({ ...RISPOSTA, anno: msg.anno || 2026, anni: [2026, 2025] });
+  });
+  hass.callService = (dominio, nome, dati) => {
+    servizi.push({ nome, dati: { ...dati } });
+    return servizio ? servizio() : Promise.resolve({ response: { testo: "testo" } });
+  };
+  card.setConfig({ vista: "bacheca" });
+  card.hass = hass;
+  await new Promise((r) => setImmediate(r));
+  const prima = richieste.length;
+  await pulsante.clic();
+  await new Promise((r) => setImmediate(r));
+  return { servizi, richieste: richieste.slice(prima), pulsante };
+}
+
+test("opening a notice of a configured year sends only the entry", async () => {
+  const { servizi, richieste } = await clicApri({ anno: 2026 });
+  assert.deepEqual(servizi, [{ nome: "leggi_comunicazione", dati: { pub_id: "7", entry_id: "entry_a" } }]);
+  assert.deepEqual(richieste, []);
+});
+
+test("opening a notice of an on-demand year sends the entry and the year apart", async () => {
+  const { servizi, richieste } = await clicApri({ anno: 2025 });
+  assert.deepEqual(servizi, [{
+    nome: "leggi_comunicazione", dati: { pub_id: "7", entry_id: "entry_a", anno: 2025 },
+  }]);
+  assert.deepEqual(richieste, [{
+    type: "cvv_dashboard/card_data", entity_id: "sensor.cvv_dashboard_mario_voti", anno: 2025,
+  }]);
+});
+
+test("a notice that does not open sends no extra data request", async () => {
+  const { richieste, pulsante } = await clicApri({
+    anno: 2025, servizio: () => Promise.reject(new Error("refused")),
+  });
+  assert.deepEqual(richieste, []);
+  assert.equal(pulsante.textContent, "Errore.");
 });
 
 function cardAnni(config, salvato = null) {
@@ -558,16 +725,129 @@ for (const selettore of [true, false]) {
   });
 }
 
-test("a saved choice wins over the configured year at cold start", () => {
+test("a saved choice wins over the configured year at cold start", async () => {
   const chiamate = [];
   const { card, hass } = cardAvvio({ anno_scolastico: "24/25" }, "2025", (msg) => {
     chiamate.push(msg);
-    return Promise.resolve(RISPOSTA);
+    return Promise.resolve({ ...RISPOSTA, anno: msg.anno || 2026, anni: [2026, 2025] });
   });
   card.hass = hass;
-  assert.equal(chiamate.length, 1);
-  assert.equal(chiamate[0].anno, 2025);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(chiamate.map((m) => m.anno), [undefined, 2025]);
 });
+
+/** Panel with a browser storage. Anna has three years on the register, Giovanna has one. */
+function pannelloConAnni(salvati) {
+  const { contesto, definiti } = nuovoContesto();
+  const memoria = new Map(Object.entries(salvati));
+  contesto.localStorage = {
+    getItem: (k) => (memoria.has(k) ? memoria.get(k) : null),
+    setItem: (k, v) => memoria.set(k, String(v)),
+    removeItem: (k) => memoria.delete(k),
+  };
+  carica(contesto);
+  const anni = { anna: [2026, 2025, 2024], giovanna: [2026] };
+  const richieste = [];
+  const pannello = nuovoPannello(definiti, ["anna", "giovanna"]);
+  pannello._hass.callWS = (msg) => {
+    const studente = msg.entity_id.includes("giovanna") ? "giovanna" : "anna";
+    richieste.push({ studente, anno: msg.anno });
+    if (msg.anno !== undefined && !anni[studente].includes(msg.anno)) {
+      return Promise.reject(Object.assign(new Error("no year"), { code: "anno_non_disponibile" }));
+    }
+    return Promise.resolve({ nome: studente, anno: msg.anno || 2026, anni: anni[studente], entita: {} });
+  };
+  const apri = async (studente) => {
+    richieste.length = 0;
+    pannello._scegli(studente);
+    await new Promise((r) => setImmediate(r));
+    return richieste.map((r) => `${r.studente}:${r.anno}`);
+  };
+  return { pannello, memoria, apri };
+}
+
+const CHIAVE_ANNO_PANNELLO = "cvv-dashboard-card:anno:pannello:";
+
+test("the panel keeps a separate year for each student", async () => {
+  const { pannello, memoria, apri } = pannelloConAnni({ [`${CHIAVE_ANNO_PANNELLO}anna`]: "2024" });
+  assert.deepEqual(await apri("anna"), ["anna:undefined", "anna:2024"]);
+  assert.deepEqual(await apri("giovanna"), ["giovanna:2026"]);
+  assert.equal(pannello._card._annoUtente, null);
+  assert.deepEqual(await apri("anna"), ["anna:undefined", "anna:2024"]);
+  assert.equal(memoria.has(`${CHIAVE_ANNO_PANNELLO}giovanna`), false);
+});
+
+test("an unavailable saved year of a student with one year falls back to Automatic", async () => {
+  const { pannello, apri } = pannelloConAnni({ [`${CHIAVE_ANNO_PANNELLO}giovanna`]: "2024" });
+  assert.deepEqual(await apri("giovanna"), ["giovanna:undefined", "giovanna:2026"]);
+  assert.equal(pannello._card._annoUtente, "auto");
+  assert.doesNotMatch(pannello._card.shadowRoot.innerHTML, /no year/);
+});
+
+test("the old year of the whole panel applies to no student", async () => {
+  const { apri } = pannelloConAnni({ "cvv-dashboard-card:anno:pannello": "2024" });
+  assert.deepEqual(await apri("giovanna"), ["giovanna:2026"]);
+});
+
+test("cards with different grades sensors do not share the saved year", () => {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({ voti: "sensor.cvv_dashboard_anna_voti" });
+  const prima = card._chiaveAnno();
+  card.setConfig({ voti: "sensor.cvv_dashboard_giovanna_voti" });
+  assert.notEqual(card._chiaveAnno(), prima);
+});
+
+test("a year of the list is requested for the account that gave the list", async () => {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const richieste = [];
+  const stati = {};
+  for (const [studente, anno] of [["anna", "26/27"], ["giovanna", "25/26"]]) {
+    const id = `sensor.cvv_dashboard_${studente}_voti`;
+    stati[id] = { entity_id: id, state: "7", last_updated: "2026-10-01T10:00:00Z", attributes: { anno } };
+  }
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({ anno_scolastico: "25/26" });
+  card.hass = {
+    states: stati,
+    callWS: (msg) => {
+      richieste.push(msg);
+      return Promise.resolve({ ...RISPOSTA, anno: msg.anno, anni: [2026, 2025, 2023] });
+    },
+  };
+  await new Promise((r) => setImmediate(r));
+  assert.equal(richieste[0].entity_id, "sensor.cvv_dashboard_giovanna_voti");
+  assert.equal(card._sensoreVoti().entity_id, "sensor.cvv_dashboard_giovanna_voti");
+});
+
+test("a rejected configured year keeps the menu with Automatic when there is one local year", async () => {
+  const errore = Object.assign(new Error("no year"), { code: "anno_non_disponibile" });
+  const { card, hass } = cardAvvio({ anno_scolastico: "25/26" }, null, () => Promise.reject(errore));
+  card.hass = hass;
+  await new Promise((r) => setImmediate(r));
+  assert.match(card.shadowRoot.innerHTML, /<option value="auto" >Automatico/);
+  assert.match(card.shadowRoot.innerHTML, /<option value="2026" >/);
+});
+
+for (const [titolo, attributo, anno] of [
+  ["a previous year with a local sensor", "25/26", 2025],
+  ["the current year with a local sensor", "26/27", 2026],
+]) {
+  test(`the data request names ${titolo}`, () => {
+    const chiamate = [];
+    const { card, hass } = cardAvvio({}, String(anno), (msg) => {
+      chiamate.push(msg);
+      return Promise.resolve({ ...RISPOSTA, anno, anni: [2026, 2025] });
+    });
+    hass.states["sensor.cvv_dashboard_mario_voti"].attributes.anno = attributo;
+    card.hass = hass;
+    assert.equal(chiamate.length, 1);
+    assert.equal(chiamate[0].type, "cvv_dashboard/card_data");
+    assert.equal(chiamate[0].anno, anno);
+  });
+}
 
 test("the card shows the server message when the configured year is rejected", async () => {
   const errore = Object.assign(new Error("Anno 2025 non disponibile per questo account."), {
@@ -811,4 +1091,167 @@ test("an explicit sensor gives the data when the WebSocket command is not availa
   };
   await new Promise((r) => setImmediate(r));
   assert.equal(card._datiEntita.voti, sensore);
+});
+
+/** DOMParser minimo per i testi di prova: tag ben formati, attributi tra virgolette. */
+class ParserDiProva {
+  parseFromString(sorgente) {
+    const decodifica = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g,
+      (_, n) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[n]));
+    const elemento = (tag, attributi = {}) => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      getAttribute: (n) => (n in attributi ? attributi[n] : null),
+      get textContent() { return this.childNodes.map((n) => n.textContent).join(""); },
+    });
+    const body = elemento("body");
+    const pila = [body];
+    const pezzi = sorgente.matchAll(/<(\/?)([a-z][a-z0-9]*)([^>]*)>|[^<]+/gi);
+    for (const [pezzo, chiusura, tag, resto] of pezzi) {
+      if (!tag) {
+        const testo = decodifica(pezzo);
+        pila.at(-1).childNodes.push({ nodeType: 3, nodeValue: testo, textContent: testo });
+      } else if (chiusura) {
+        pila.pop();
+      } else {
+        const attributi = Object.fromEntries(
+          [...resto.matchAll(/([a-z-]+)="([^"]*)"/gi)].map((m) => [m[1], decodifica(m[2])]));
+        const nodo = elemento(tag, attributi);
+        pila.at(-1).childNodes.push(nodo);
+        if (tag.toLowerCase() !== "br") pila.push(nodo);
+      }
+    }
+    const querySelectorAll = (selettore) => {
+      const nomi = selettore.split(",").map((s) => s.trim().toUpperCase());
+      const trovati = [];
+      const cerca = (padre) => (padre.childNodes || []).forEach((n) => {
+        if (nomi.includes(n.tagName))
+          trovati.push({ remove: () => { padre.childNodes = padre.childNodes.filter((x) => x !== n); } });
+        cerca(n);
+      });
+      cerca(body);
+      return trovati;
+    };
+    return { body, querySelectorAll };
+  }
+}
+
+/** Disegna una comunicazione; ritorna la vista, il testo iniziale e l'HTML ricostruito. */
+function comunicazione(testo, { troncato = false } = {}) {
+  const { contesto, definiti } = nuovoContesto();
+  Object.assign(contesto, { DOMParser: ParserDiProva, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, URL });
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  const items = [{ pub_id: "1", titolo: "T", letto: true, testo, troncato }];
+  const html = card._vistaBacheca({ bacheca: { attributes: { items } } });
+  const [, visibile] = /<div class="testo"[^>]*>([\s\S]*?)<\/div>/.exec(html);
+  return { html, visibile, ricco: card._comunicazioneHtml(testo) };
+}
+
+test("a short notice keeps its safe link active without an expansion button", () => {
+  const { html, visibile } = comunicazione('<p><a href="https://example.org/a">Avviso</a></p>');
+  assert.equal(visibile,
+    '<a href="https://example.org/a" target="_blank" rel="noopener noreferrer">Avviso</a>');
+  assert.doesNotMatch(html, /data-espandi/);
+});
+
+test("a long or truncated notice shows a text preview and keeps the link for the expansion", () => {
+  const link = '<a href="https://example.org/a">Avviso</a>';
+  for (const [testo, opzioni] of [
+    [`<p>${"parola ".repeat(40)}${link}</p>`, {}],
+    [`<p>${link}</p>`, { troncato: true }],
+  ]) {
+    const { html, visibile, ricco } = comunicazione(testo, opzioni);
+    assert.doesNotMatch(visibile, /<a /);
+    assert.match(visibile, /…$/);
+    assert.match(html, /data-espandi="1"/);
+    assert.match(html, /data-html="[^"]*&lt;a href=/);
+    assert.match(ricco.html,
+      /<a href="https:\/\/example\.org\/a" target="_blank" rel="noopener noreferrer">Avviso<\/a>/);
+  }
+});
+
+test("a short notice blocks unsupported schemes, scripts and event attributes", () => {
+  const { visibile } = comunicazione(
+    '<p onclick="x()"><script>x()</script><a href="javascript:x()">uno</a>' +
+    '<a href="data:text/html,x">due</a><a href="mailto:a@example.org">tre</a>' +
+    '<a href="https://example.org/" onmouseover="x()">quattro</a></p>');
+  assert.equal(visibile,
+    'tre<a href="https://example.org/" target="_blank" rel="noopener noreferrer">quattro</a>');
+});
+
+for (const [vista, chiave, soloCompiti] of [["Agenda", "agenda", false], ["homework", "compiti", true]]) {
+  test(`the ${vista} view marks saved rows after a failed read and clears the mark later`, () => {
+    const { contesto, definiti } = nuovoContesto();
+    carica(contesto);
+    const card = new (definiti.get("cvv-dashboard-card"))();
+    card.setConfig({});
+    const items = [{ inizio: "2999-01-01", materia: "Materia", note: "saved row", tipo: "Compiti" }];
+    const disegna = (stato_dati) =>
+      card._vistaAgenda({ [chiave]: { attributes: { items, stato_dati } } }, soloCompiti);
+    assert.match(disegna("errore"), /possono non essere aggiornati[\s\S]*saved row/);
+    assert.doesNotMatch(disegna("ok"), /Aggiornamento non riuscito/);
+  });
+}
+
+// The dates of the Agenda depend on the school year. The homework dates do not.
+function righeDellAnno(annoScolastico, soloCompiti) {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({});
+  const riga = (inizio, note) => ({ inizio, note, materia: "Materia", tipo: "Compiti" });
+  const items = [riga("2000-10-01", "earlier row"), riga("2999-01-01", "later row")];
+  const anno = `${annoScolastico}/${annoScolastico + 1}`;
+  return card._vistaAgenda(
+    { media: { attributes: { anno } }, agenda: { attributes: { items } } },
+    soloCompiti,
+  );
+}
+
+const adessoPerAnno = new Date();
+const annoInCorso = adessoPerAnno.getFullYear() - (adessoPerAnno.getMonth() >= 8 ? 0 : 1);
+
+test("the Agenda of the active school year hides earlier dates", () => {
+  const html = righeDellAnno(annoInCorso, false);
+  assert.match(html, /later row/);
+  assert.doesNotMatch(html, /earlier row/);
+});
+
+test("the Agenda of a completed school year shows all dates", () => {
+  assert.match(righeDellAnno(2000, false), /earlier row[\s\S]*later row/);
+});
+
+test("the homework view hides earlier dates for each school year", () => {
+  for (const anno of [2000, annoInCorso]) {
+    const html = righeDellAnno(anno, true);
+    assert.match(html, /later row/);
+    assert.doesNotMatch(html, /earlier row/);
+  }
+});
+
+test("an unavailable Agenda sensor never gives a confirmed empty list", () => {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({});
+  const ent = { agenda: { state: "unavailable", attributes: {} } };
+  assert.match(card._vistaAgenda(ent), /Agenda non disponibile/);
+  assert.match(card._vistaAgenda(ent, true), /Compiti non disponibili/);
+});
+
+test("a change of the Agenda sensor state redraws the card", () => {
+  const { contesto, definiti } = nuovoContesto();
+  carica(contesto);
+  const card = new (definiti.get("cvv-dashboard-card"))();
+  card.setConfig({});
+  const id = "sensor.cvv_dashboard_mario_agenda";
+  const stato = (last_updated) => ({ states: { [id]: { entity_id: id, last_updated, attributes: {} } } });
+  let disegni = 0;
+  card._disegna = () => { disegni += 1; };
+  card.hass = stato("2026-10-01T10:00:00Z");
+  card.hass = stato("2026-10-01T10:00:00Z");
+  card.hass = stato("2026-10-01T11:00:00Z");
+  assert.equal(disegni, 2);
 });

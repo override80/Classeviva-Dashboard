@@ -3,6 +3,61 @@
 All important changes to this project are in this file.
 Each section has the version number and the date of the release.
 
+## Unreleased
+
+### Fixed
+
+- The setup and the options now accept only the school years that the card can request.
+- These years are the portfolio years and the year before the latest one. Existing entries keep their year.
+- A card without an account filter requests a listed year for the account that gave the list.
+- The guides now describe the Agenda dates of a completed school year and the separate rule for homework.
+- The grade rows and all average values now come from the same read.
+- A new grade list without a grade for the average no longer shows an old average.
+- After a failed grade read, the integration keeps the full previous grade data.
+- A valid empty grade page now removes the old grades of the same year.
+- The Agenda and homework views show a warning when saved rows remain after a failed refresh.
+- A change of only the Agenda status now redraws the card.
+- A malformed row in the REST answer for the grades or the agenda does not stop the update.
+- The integration skips that row and keeps the valid rows. It writes a warning in the log.
+- The integration also writes a warning when it cannot use the full answer.
+- The grades of the previous school year no longer stay in the data of the current year. Select the previous year to see them.
+- The card sends the selected school year with each data request.
+- The card keeps a separate school year for each student, also in the side menu page.
+- The card checks a saved year before it uses the year. If the year is not available, the card uses Automatic.
+- The year menu stays visible when the card cannot show the selected year.
+- Select the year again in the side menu page. The card does not use the old shared selection.
+- A short notice keeps its links active. You do not need to expand the notice.
+- The card opens a notice of a school year that is loaded on demand. It sends the entry and the year separately.
+- The service `leggi_comunicazione` accepts the optional field `anno`. It needs `entry_id`.
+- A school year that you open in the card can now start the password request after three hours of 422 answers.
+- A failed request for that year does not restart the three-hour wait.
+- A fixed school year no longer reads the current server when the portfolio does not confirm the year.
+- The update of a fixed year fails and keeps the previous data if the portfolio is empty or not available.
+- The setup and the options reject a school year that the portfolio does not confirm.
+- A note read is uncertain when the portal answer does not contain the ID of the note.
+- A note stays unread when the answer has no text and the new list shows the note as unread.
+- Errors of the web login and of the previous-year sign-on do not contain remote text or addresses.
+- These errors keep the HTTP status and the type of the exception for diagnosis.
+- A malformed item in the noticeboard answer does not stop the update of the other data.
+- The sensor then keeps the last good noticeboard list and sets `obsoleto` to true.
+- A lesson answer with an error object or a wrong type is a failed read. It is not an empty list.
+- After a failed read, the integration keeps the last good lesson list of the same school year.
+- The lesson sensor and the lesson calendar show the school year and the status of the list.
+- An HTTP error or an invalid answer of the web agenda is a failed read. It is not an empty agenda.
+- After a failed read, the integration keeps the last good agenda if REST gives no events.
+- The card shows that the noticeboard is not available after a failed first read.
+- The card shows a warning above an old noticeboard list.
+- The update button stays available when the noticeboard list is empty.
+- A noticeboard list request without an answer stops after 10 seconds. The other data stays available.
+- The Colloqui view shows a warning when a read fails and saved rows remain.
+- The view then does not show a saved free slot as available.
+- An unread notice keeps its read button after the card loads its text.
+- The guides now describe the automatic school-year selection correctly.
+- The guides and the README now describe the label of the active tab on narrow cards.
+- The Agenda does not accept an event with a date that is impossible or has a wrong format.
+- The Agenda keeps the valid events when other events in the same answer have an invalid date.
+- A malformed or slow notice text answer no longer stops the update. The notice stays in the list without its text.
+
 ## 0.4.22 - 2026-12-21
 
 ### Changed

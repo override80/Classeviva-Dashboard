@@ -1,6 +1,10 @@
 # Views and symbols
 
-CVV Dashboard uses Italian labels because these are the labels in the card. The symbols stay next to the labels. Below 460 pixels, the card shows only the symbols.
+CVV Dashboard uses Italian labels because these are the labels in the card. The symbols stay next to the labels. The tabs change with the card width, not the window width:
+
+- Above 460 pixels, each tab shows the symbol and the label.
+- From 301 to 460 pixels, each tab shows the symbol. Only the active tab also shows the label.
+- At 300 pixels and below, each tab shows only the symbol.
 
 ## Card views
 
@@ -9,12 +13,23 @@ CVV Dashboard uses Italian labels because these are the labels in the card. The 
 | ◎ | Medie | General average and term results. |
 | ▤ | Voti | General average, subject results, and recent marks. Select a subject to see its marks. |
 | ✉ | Bacheca | School notices, text, and attachments. Use the unread filter to show unread notices. |
-| ▦ | Agenda | Events and notes by date. Events start from today and use ascending date and time order. |
+| ▦ | Agenda | Events and notes by date, in ascending date and time order. The [date range](#agenda-and-compiti-dates) depends on the school year. |
 | ✎ | Annotazioni | Teacher comments and disciplinary notes. |
 | ★ | Scrutini | Published report cards. Download a report card from the card. |
-| 📝 | Compiti | Homework by date. |
+| 📝 | Compiti | Homework by date, [from today](#agenda-and-compiti-dates). |
 | ⏱ | Assenze e Ritardi | Absences, late arrivals, and early exits of the school year, newest first. Green means justified. Red means it needs justification. The view is read-only. |
-| ☎ | Colloqui | Teacher meeting slots for today and the next 27 days. The view is read-only and is for parent accounts. A booked talk shows the **Prenotato** status. Open the row to see the details that the register returns, such as teacher, subject, date, time, place, and mode. A meeting link and messages appear only when the register returns them. |
+| ☎ | Colloqui | Teacher meeting slots for today and the next 27 days. The view is read-only and is for parent accounts. A booked talk shows the **Prenotato** status. Open the row to see the details that the register returns, such as teacher, subject, date, time, place, and mode. A meeting link and messages appear only when the register returns them. If a read fails, the saved rows stay visible with a warning. The view marks them as not up to date. |
+
+## Agenda and Compiti dates
+
+The Agenda dates depend on the school year that the card shows. A school year is completed after 31 August.
+
+| School year | Agenda |
+|---|---|
+| Active | Shows the dates from today. It hides earlier dates. |
+| Completed | Shows all available dates of that year, also the dates before today. |
+
+Compiti has a separate rule. For each school year, it shows only the homework dated today or later. For a completed year, Compiti thus shows **Nessun compito con scadenza da oggi in poi.** To see the earlier homework of that year, open Agenda.
 
 ## Examples
 
@@ -47,7 +62,7 @@ The `vista` value `combo` shows all available views. The value `note` opens **An
 | **Automatico** | Follow the current school year. |
 | **Mostra nel menu laterale** | Add the CVV Dashboard panel to the Home Assistant sidebar. |
 
-The year selector appears when more than one year is available. The selection stays in the browser. On the student panel, it applies to all students.
+The year selector appears when more than one year is available. The selection stays in the browser. Each student has a separate selection.
 
 ## HACS update alert
 
@@ -61,7 +76,7 @@ Select the symbol to open the Home Assistant Updates page. Install the update th
 |---|---|---|
 | `vista` | `medie`, `voti`, `bacheca`, `agenda`, `note`, `scrutini`, `compiti`, `assenze`, `colloqui`, `combo` | `combo` |
 | `account` | Student part of the entity ID. The card uses only the sensors with exactly this student part. | Detected account |
-| `anno_scolastico` | A year, for example `25/26` | Latest year |
+| `anno_scolastico` | A year, for example `25/26` | Automatic. If `selettore_anno` is `false`, the latest year of the Voti sensors. |
 | `titolo` | Heading text; an empty value hides the heading | Student name |
 | `animazioni` | `true` or `false` | `true` |
 | `selettore_anno` | `true` or `false` | `true` |
@@ -89,9 +104,17 @@ massimo: 10
 
 ## Grades and messages
 
-Grades use a colour scale from red to green. Bacheca text is formatted for display. Links open in a new browser tab. The card does not run scripts from a notice.
+Grades use a colour scale from red to green. Bacheca text is formatted for display. Links open in a new browser tab. A short notice shows active links immediately. For a long notice, select **Leggi tutto** to use the links. The card does not run scripts from a notice.
 
-Opening a notice with **Leggi tutto** marks it as read on the ClasseViva register. Opening a report card from this card does not record that you viewed it.
+The Bacheca view has three separate actions for notice text:
+
+- **Carica testi** loads missing notice text. It does not mark a notice as read.
+- **Leggi tutto** expands long text in the card. It does not change the read state.
+- **Segna come letta** or **Apri (la segna come letta)** marks the notice as read on the ClasseViva register.
+
+An unread notice has one of these two read buttons. The card shows **Segna come letta** when it has the text. It shows **Apri (la segna come letta)** when it does not have the text. This button also asks ClasseViva for the text.
+
+Opening a report card from this card does not record that you viewed it.
 
 ## Unread notes
 

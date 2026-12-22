@@ -81,6 +81,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .const import BASE_HOST, WEB_USER_AGENT
+from .dates import data_agenda
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,6 +143,8 @@ _RE_DATA = re.compile(r'class="voto_data cella_data">(?P<d>[^<]*)</span>')
 _RE_VALORE = re.compile(
     r'class="(?P<cls>[^"]*cella_div[^"]*)"[^>]*title="(?P<title>[^"]*)"[^>]*>\s*'
     r'<p[^>]*>(?P<val>.*?)</p>', re.S)
+# cella con un voto: i segnaposto della griglia hanno l'evento_id vuoto
+_RE_EVENTO_VOTO = re.compile(r'evento_id="[^"]+"')
 _RE_VAR_JS = r'var\s+{nome}\s*=\s*"([^"]*)"'
 
 # Pagina Note: tabella con Autore | Data | Nota | Tipo di nota.
@@ -265,6 +268,15 @@ def parse_voti(pagina: str, anno_inizio: int | None = None) -> dict:
     return {"periodi": periodi, "voti": voti}
 
 
+def pagina_voti_vuota(pagina: str) -> bool:
+    """True se la pagina dei voti e' riconosciuta e non ha nessun voto.
+
+    Servono le schede dei periodi: una pagina diversa (errore, manutenzione) non
+    e' un elenco vuoto. Lo stesso vale se ci sono voti che il parser non legge.
+    """
+    return bool(_RE_SESSIONI.search(pagina)) and not _RE_EVENTO_VOTO.search(pagina)
+
+
 def _media(voti: list[dict]) -> float | None:
     vals = [v["valore"] for v in voti
             if v.get("valore") is not None and not v.get("escluso_media")]
@@ -307,14 +319,15 @@ def parse_eventi(eventi: list[dict]) -> list[dict]:
     (evtDatetimeBegin/evtDatetimeEnd/subjectDesc/notes/authorName/evtCode) sia
     che i dati arrivino dal REST sia che arrivino dal portale. Il campo "tipo"
     e' in piu' rispetto al REST e serve a smistare gli eventi per calendario.
+    An event without a valid start date is not used.
     """
     fuori: list[dict] = []
     for e in eventi or []:
         tipo = (e.get("tipo") or "").lower()
-        inizio = (e.get("start") or "").replace(" ", "T")
+        inizio = data_agenda(e.get("start"))
         if not inizio:
             continue
-        fine = (e.get("end") or "").replace(" ", "T")
+        fine = data_agenda(e.get("end"))
         materia = _riga_singola(e.get("materia_desc") or "")
         autore = _riga_singola(e.get("autore_desc") or "")
 
@@ -330,8 +343,27 @@ def parse_eventi(eventi: list[dict]) -> list[dict]:
             "tipo": tipo,
         })
 
+    scartati = len(eventi or []) - len(fuori)
+    if scartati:
+        _LOGGER.warning("Agenda: ignored %s events with an invalid date", scartati)
     fuori.sort(key=lambda x: x["evtDatetimeBegin"])
     return fuori
+
+
+def _eventi_validi(eventi) -> bool:
+    """True for a list of events that `parse_eventi` can read.
+
+    An empty list is valid. A list with items needs at least one valid start date.
+    """
+    if not isinstance(eventi, list):
+        return False
+    campi = ("tipo", "materia_desc", "autore_desc", "title")
+    if not all(
+        isinstance(e, dict) and all(isinstance(e.get(c) or "", str) for c in campi)
+        for e in eventi
+    ):
+        return False
+    return not eventi or any(data_agenda(e.get("start")) for e in eventi)
 
 
 def chiave_titolo(titolo: str | None) -> str:
@@ -516,6 +548,12 @@ def _percorso(url) -> str:
     return urlsplit(str(url)).path.split(";")[0] or "/"
 
 
+def _categoria(err: Exception, stato: int | None) -> str:
+    """Tipo di eccezione e stato HTTP, per i log. Mai il testo dell'eccezione."""
+    nome = type(err).__name__
+    return f"{nome}, stato HTTP {stato}" if stato is not None else nome
+
+
 def _campi(voce: dict) -> str:
     """Nomi e tipi dei campi, per il log. Mai i valori."""
     return ", ".join(sorted(
@@ -581,6 +619,9 @@ class CvvDashboardWebApi:
         """Autentica sul portale PHP e ottiene il cookie PHPSESSID."""
         self._logged_in = False
         self._prev_host_attivo = None
+        # Negli errori solo categoria, stato HTTP e tipo di eccezione: testo
+        # remoto e indirizzi finirebbero nei log.
+        stato = None
         try:
             # Il portale si aspetta che la sessione esista gia': apri prima il login.
             async with self._session.get(
@@ -600,16 +641,22 @@ class CvvDashboardWebApi:
                        "Referer": f"https://{self._server}{LOGIN_PAGE}"},
                 ),
             ) as resp:
+                stato = resp.status
                 data = await resp.json(content_type=None)
         except aiohttp.ClientError as err:
-            raise CvvDashboardWebError(f"Portale web non raggiungibile: {err}") from err
+            raise CvvDashboardWebError(
+                f"Portale web non raggiungibile ({_categoria(err, stato)})") from None
         except ValueError as err:
-            raise CvvDashboardWebError(f"Risposta di login non valida: {err}") from err
+            raise CvvDashboardWebError(
+                f"Risposta di login non valida ({_categoria(err, stato)})") from None
 
-        auth = (data or {}).get("data", {}).get("auth", {})
+        corpo = data.get("data") if isinstance(data, dict) else None
+        auth = corpo.get("auth") if isinstance(corpo, dict) else None
+        if not isinstance(auth, dict):
+            auth = {}
         if not auth.get("loggedIn"):
-            errori = auth.get("errors") or (data or {}).get("error") or "credenziali rifiutate"
-            raise CvvDashboardWebError(f"Login al portale web fallito: {errori}")
+            raise CvvDashboardWebError(
+                f"Login al portale web fallito: accesso rifiutato (stato HTTP {stato})")
         self._logged_in = True
         _LOGGER.debug("Login portale web ok (account %s)",
                       auth.get("accountInfo", {}).get("type"))
@@ -619,19 +666,22 @@ class CvvDashboardWebApi:
         if self._prev_host_attivo == host:
             return
         url = f"https://{self._server}{SSO_PREV_PATH.format(host=host)}"
+        stato = None
         try:
             async with self._session.get(
                 url,
                 headers=self._headers(Accept="text/html",
                                       Referer=f"https://{self._server}{MENU_PATH}"),
             ) as resp:
+                stato = resp.status
                 await resp.read()
                 finale = str(resp.url)
         except aiohttp.ClientError as err:
-            raise CvvDashboardWebError(f"SSO anno precedente fallito: {err}") from err
+            raise CvvDashboardWebError(
+                f"SSO anno precedente fallito ({_categoria(err, stato)})") from None
         if host not in finale:
             raise CvvDashboardWebError(
-                f"SSO anno precedente non ha raggiunto {host} (finito su {finale})")
+                f"SSO anno precedente non ha raggiunto {host} (stato HTTP {stato})")
         self._prev_host_attivo = host
 
     def _fallita(self, motivo: str, url=None, *, definitiva: bool = False) -> None:
@@ -730,29 +780,38 @@ class CvvDashboardWebApi:
 
         Ogni piano e' (host, anno_di_inizio, e_anno_concluso): si prende il primo
         che restituisce almeno un voto.
+
+        "stato" e' "ok" se ci sono voti o se ogni pagina letta e' un elenco vuoto
+        valido; altrimenti e' "errore".
         """
         risultato: dict = {"voti": [], "periodi": {}, "media": None,
                            "medie_materia": [], "medie_periodo": {},
                            "anno": None, "fonte": None}
+        letture_valide = []
 
         for host, anno, storico in piani:
             pagina = await self._con_sessione(
                 host, storico, lambda: self._scarica_voti(host), "voti"
             )
             if pagina is None:
+                letture_valide.append(False)
                 continue
 
             dati = parse_voti(pagina, anno)
             if not dati["voti"]:
                 _LOGGER.debug("Nessun voto su %s (anno %s)", host, anno)
+                letture_valide.append(pagina_voti_vuota(pagina))
                 continue
 
             risultato.update(dati)
             risultato.update(calcola_medie(dati["voti"]))
             risultato["anno"] = f"{anno}/{anno + 1}" if anno else None
             risultato["fonte"] = host
+            risultato["stato"] = "ok"
             return risultato
 
+        valido = bool(letture_valide) and all(letture_valide)
+        risultato["stato"] = "ok" if valido else "errore"
         return risultato
 
     # ---------------------------------------------------------------- agenda
@@ -827,6 +886,11 @@ class CvvDashboardWebApi:
                 pagina = await resp.text()
                 if "login.php" in str(resp.url):
                     return self._fallita("redirect al login", resp.url)
+                if resp.status != 200:
+                    return self._fallita(
+                        f"stato HTTP {resp.status}", resp.url,
+                        definitiva=resp.status not in (401, 403),
+                    )
 
             def _var(nome: str) -> str:
                 m = re.search(_RE_VAR_JS.format(nome=nome), pagina)
@@ -864,6 +928,13 @@ class CvvDashboardWebApi:
                 stato = resp.status
                 tipo = resp.headers.get("Content-Type", "")
                 testo = await resp.text()
+                if "login.php" in str(resp.url):
+                    return self._fallita("redirect al login", resp.url)
+                if stato != 200:
+                    return self._fallita(
+                        f"stato HTTP {stato}", resp.url,
+                        definitiva=stato not in (401, 403),
+                    )
         except aiohttp.ClientError as err:
             _LOGGER.debug("Agenda non scaricata da %s: %s", host, err)
             return self._fallita(f"errore di rete ({type(err).__name__})")
@@ -882,7 +953,9 @@ class CvvDashboardWebApi:
                 f"pagina agenda: {len(pagina)} caratteri, {_riassunto_html(pagina)})",
                 url,
             )
-        return eventi if isinstance(eventi, list) else []
+        if not _eventi_validi(eventi):
+            return self._fallita("risposta agenda in un formato non valido", url)
+        return eventi
 
     # ------------------------------------------------------------------ note
 
@@ -934,7 +1007,7 @@ class CvvDashboardWebApi:
         Invia UNA sola POST, senza nuovi tentativi e senza nuovo login: la
         sessione va verificata prima con una richiesta passiva. Ritorna
         (esito, testo). Esito: "ok" (confermata dal server: solo stato HTTP 200
-        con l'evento della nota), "rifiutata" (non eseguita) oppure "incerta"
+        con l'evento che ha lo stesso evtId), "rifiutata" (non eseguita) oppure "incerta"
         (non si sa se la lettura e' registrata).
         """
         url = f"https://{host}" + NOTA_LETTA_PATH.format(
@@ -972,7 +1045,7 @@ class CvvDashboardWebApi:
         if (
             stato != 200
             or not isinstance(evento, dict)
-            or str(evento.get("evtId", nota_id)) != nota_id
+            or str(evento.get("evtId")) != nota_id
         ):
             _LOGGER.warning("Lettura della nota senza conferma (stato HTTP %s)", stato)
             return "incerta", ""
@@ -1159,31 +1232,33 @@ class CvvDashboardWebApi:
 
     async def async_fetch_agenda(self, piani: list[tuple[str, int | None, bool]]) -> dict:
         """Scarica l'agenda (compiti, annotazioni, prenotazioni) con gli stessi piani."""
-        # "stato" is "ok" when at least one request answered, also with an empty list.
+        # "stato" is "ok" when a request gives events, or when all requests
+        # give a valid empty list.
         risultato: dict = {
             "agenda": [], "anno": None, "anno_inizio": None, "fonte": None, "stato": "errore",
         }
+        fallita = False
 
         for host, anno, storico in piani:
             eventi = await self._con_sessione(
                 host, storico, lambda: self._scarica_eventi(host, anno), "agenda"
             )
-            if eventi is not None:
-                risultato["stato"] = "ok"
+            if eventi is None:
+                fallita = True
+                continue
             if not eventi:
                 _LOGGER.debug("Nessun evento in agenda su %s (anno %s)", host, anno)
                 continue
 
-            normalizzati = parse_eventi(eventi)
-            if not normalizzati:
-                continue
-
-            risultato["agenda"] = normalizzati
+            risultato["stato"] = "ok"
+            risultato["agenda"] = parse_eventi(eventi)
             risultato["anno"] = f"{anno}/{anno + 1}" if anno else None
             risultato["anno_inizio"] = anno
             risultato["fonte"] = host
             return risultato
 
+        if not fallita:
+            risultato["stato"] = "ok"
         return risultato
 
 

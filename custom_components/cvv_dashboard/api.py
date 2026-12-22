@@ -48,6 +48,7 @@ Nessun TLS-fingerprint particolare: aiohttp/requests standard funzionano.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -56,7 +57,9 @@ import aiohttp
 from .const import ANNO_ULTIMO, API_KEY, USER_AGENT, BASE_HOST
 from .absences import normalizza as normalizza_assenze
 from .absences import valido as assenze_valide
+from .dates import eventi_rest
 from .lessons import normalizza as normalizza_lezioni
+from .lessons import valido as lezioni_valide
 from .talks import RispostaNonRiconosciuta, descrivi, formato_richiesta, unisci
 
 _LOGGER = logging.getLogger(__name__)
@@ -67,6 +70,12 @@ LOGIN_URL = "/rest/v1/auth/login"
 # nuovi scaricare per ciclo, per non fare raffiche di richieste a ogni update.
 TESTI_COMUNICAZIONI = 30
 TESTI_PER_CICLO = 25
+# Seconds for the noticeboard list. It is shorter than the limit of the whole
+# update, so a slow noticeboard does not stop the other data.
+TIMEOUT_BACHECA = 10
+# Seconds for one notice text and for all notice texts of one update.
+TIMEOUT_TESTO = 5
+TIMEOUT_TESTI = 10
 
 # Stati sotto 500 che indicano un problema temporaneo, non un rifiuto del registro.
 STATI_TEMPORANEI = (408, 420, 429)
@@ -109,19 +118,72 @@ def host_storico(server: str, anno: int) -> str:
     return f"{nome}{anno % 100:02d}.{dominio}"
 
 
-def _codice_errore(data, *segreti: str) -> str:
-    """Il campo "error" della risposta, ripulito, per capire dai log il rifiuto.
+_CODICI_422_CONSENTITI = {
+    # Risposta di ClasseViva già vista. Il testo restituito è costante:
+    # nessun carattere del valore remoto entra nel messaggio.
+    "120:<b>WsAuth</b>": "120: WsAuth",
+}
 
-    Il resto del corpo non va nei messaggi. Se il campo ripete utente o
-    password, si scarta.
-    """
+
+def _codice_errore(data) -> str:
+    """Restituisce solo un codice 422 noto, mai testo remoto libero."""
     errore = data.get("error") if isinstance(data, dict) else None
-    if not isinstance(errore, str):
-        return ""
-    if any(s and s.lower() in errore.lower() for s in segreti):
-        return ""
-    pulito = re.sub(r"[^A-Za-z0-9 :/._-]", "", errore).strip()[:80]
-    return f": {pulito}" if pulito else ""
+    codice = _CODICI_422_CONSENTITI.get(errore) if isinstance(errore, str) else None
+    return f": {codice}" if codice else ""
+
+
+def _comunicazione_valida(voce) -> bool:
+    """True se la voce della bacheca ha una forma che il codice sa leggere.
+
+    I campi assenti o null sono ammessi.
+    """
+    if not isinstance(voce, dict):
+        return False
+    if any(not isinstance(voce.get(k), (str, type(None))) for k in ("pubDT", "cntTitle")):
+        return False
+    allegati = voce.get("attachments")
+    return allegati is None or (
+        isinstance(allegati, list) and all(isinstance(a, dict) for a in allegati)
+    )
+
+
+_TESTI_VOTO = ("evtDate", "subjectDesc", "componentDesc", "evtCode", "notesForFamily")
+_VALORI_VOTO = ("displayValue", "decimalValue")
+_TESTI_AGENDA = (
+    "evtDatetimeBegin", "evtDatetimeEnd", "evtDateBegin", "evtDateEnd", "evtDate",
+    "subjectDesc", "notes", "authorName", "evtCode", "tipo",
+)
+
+
+def _voto_valido(voce) -> bool:
+    """True se la riga REST di un voto ha una forma leggibile. Assenti o null ammessi."""
+    return (
+        isinstance(voce, dict)
+        and all(isinstance(voce.get(k), (str, type(None))) for k in _TESTI_VOTO)
+        and all(isinstance(voce.get(k), (str, int, float, type(None))) for k in _VALORI_VOTO)
+    )
+
+
+def _evento_valido(voce) -> bool:
+    """True se la riga REST dell'agenda ha una forma leggibile. Assenti o null ammessi."""
+    return isinstance(voce, dict) and all(
+        isinstance(voce.get(k), (str, type(None))) for k in _TESTI_AGENDA
+    )
+
+
+def _righe_valide(body, chiave: str, valida) -> list:
+    """Righe leggibili di una risposta REST; una riga errata non scarta le altre.
+
+    I messaggi non contengono mai valori della risposta.
+    """
+    righe = body.get(chiave) if isinstance(body, dict) else None
+    if not isinstance(righe, list):
+        _LOGGER.warning("%s: risposta REST non utilizzabile", chiave)
+        return []
+    buone = [riga for riga in righe if valida(riga)]
+    if len(buone) < len(righe):
+        _LOGGER.warning("%s: scartate %d righe REST non valide", chiave, len(righe) - len(buone))
+    return buone
 
 
 class CvvDashboardApi:
@@ -187,15 +249,19 @@ class CvvDashboardApi:
     def anni_disponibili(self) -> list[int]:
         """Anni di inizio che si possono chiedere, dal piu' recente.
 
-        Se il portfolio ne elenca piu' di uno si usa quell'elenco. Altrimenti si
-        offrono solo l'anno in corso e quello appena concluso, gli unici server
-        che il client sa gia' raggiungere.
+        E' l'unica regola per il menu della card, le richieste al volo, la
+        configurazione e le opzioni: gli anni del portfolio, piu' quello appena
+        concluso, che serve da ripiego quando il nuovo anno non e' partito.
         """
-        if len(self.anni_portfolio) > 1:
-            return list(self.anni_portfolio)
-        if self.newest_yy:
-            return [self.newest_yy, self.newest_yy - 1]
-        return []
+        if not self.newest_yy:
+            return []
+        return sorted(
+            {self.newest_yy, self.newest_yy - 1, *self.anni_portfolio}, reverse=True
+        )
+
+    def anno_supportato(self, anno: int | None) -> bool:
+        """True se si puo' scegliere l'anno; None segue il piu' recente."""
+        return anno is None or anno in self.anni_disponibili()
 
     def _headers(self, token: str | None = None) -> dict[str, str]:
         h = {
@@ -233,7 +299,7 @@ class CvvDashboardApi:
         # Il corpo della risposta non va nei messaggi: finirebbero nei log.
         if status == 422:
             # Password scaduta / va cambiata dal portale, oppure un rifiuto passeggero
-            codice = _codice_errore(data, self._username, self._password)
+            codice = _codice_errore(data)
             raise CvvDashboardLoginRifiutato(f"Login non processabile (422{codice}).")
         if status == 420:
             # temporaneo: riprovare piu' tardi, non chiedere di riautenticarsi
@@ -303,15 +369,16 @@ class CvvDashboardApi:
         )
 
     @staticmethod
-    def host_anno(anno: int, newest: int | None, server: str = BASE_HOST) -> str:
+    def host_anno(anno: int, newest: int | None, server: str = BASE_HOST) -> str | None:
         """Server che ospita un dato anno scolastico.
 
         L'anno in corso sta sul server scelto, quelli conclusi su web{YY}
-        (2025/26 -> web25 sullo stesso dominio).
+        (2025/26 -> web25 sullo stesso dominio). Senza l'anno piu' recente del
+        portfolio, o per un anno successivo, non c'e' un server: ritorna None.
         """
-        if newest is None or anno >= newest:
-            return server
-        return host_storico(server, anno)
+        if newest is None or anno > newest:
+            return None
+        return server if anno == newest else host_storico(server, anno)
 
     def piani_anno(self) -> list[tuple[str, int | None, bool]]:
         """Server/anno da interrogare, in ordine di preferenza.
@@ -319,10 +386,11 @@ class CvvDashboardApi:
         Ogni elemento e' (host, anno_di_inizio, e_anno_concluso). Se l'utente ha
         scelto un anno preciso c'e' un solo piano; altrimenti si prova l'anno in
         corso e, se non e' ancora partito, si ripiega su quello appena concluso.
+        L'elenco e' vuoto se il portfolio non conferma l'anno scelto.
         """
         if self.anno is not None:
             host = self.host_anno(self.anno, self.newest_yy, self.server)
-            return [(host, self.anno, host != self.server)]
+            return [(host, self.anno, host != self.server)] if host else []
 
         piani: list[tuple[str, int | None, bool]] = [(self.server, self.newest_yy, False)]
         if self.prev_host:
@@ -409,7 +477,8 @@ class CvvDashboardApi:
 
     async def async_fetch(self) -> dict:
         """Scarica tutti i dati, rifacendo il login se il token e' scaduto."""
-        if not self.token:
+        # Senza un piano l'anno scelto non e' confermato: il login rilegge il portfolio.
+        if not self.token or not self.piani_anno():
             await self.login()
         try:
             return await self._scarica()
@@ -422,6 +491,12 @@ class CvvDashboardApi:
 
     async def _scarica(self) -> dict:
         """Un giro completo di download, con degrado morbido se qualcosa non c'è."""
+        if not self.piani_anno():
+            # Nessuna richiesta: i dati di un altro anno non vanno sotto quello scelto.
+            raise CvvDashboardApiError(
+                f"Anno scolastico {self.anno}/{self.anno + 1} non disponibile: "
+                "il portfolio non lo conferma."
+            )
         result: dict = {
             "first_name": self.first_name,
             "student_id": self.student_id,
@@ -429,13 +504,18 @@ class CvvDashboardApi:
 
         # --- Voti (+ media) --- risorsa legata all'anno ---------------------
         grades_body, gr_host, gr_year = await self._get_year_bound("grades")
-        grades = (grades_body or {}).get("grades", []) if isinstance(grades_body, dict) else []
+        # senza host la richiesta e' fallita ed e' gia' nel log
+        grades = _righe_valide(grades_body, "grades", _voto_valido) if gr_host else []
         result["grades"] = grades
         result["grades_year"] = gr_year
+        # una risposta senza nessuna riga leggibile non e' un elenco vuoto valido
+        righe = grades_body.get("grades") if isinstance(grades_body, dict) else None
+        valida = bool(gr_host) and isinstance(righe, list) and (bool(grades) or not righe)
+        result["grades_stato"] = "ok" if valida else "errore"
         result["media"] = _average(grades)
 
         # --- File / materiale dei docenti (didattica) ----------------------
-        did_body, _, _ = await self._get_year_bound("didactics")
+        did_body, _, result["didactics_anno"] = await self._get_year_bound("didactics")
         # nel JSON la chiave è scritta "didacticts" (refuso lato Spaggiari)
         if isinstance(did_body, dict):
             result["didactics"] = did_body.get("didacticts") or did_body.get("didactics") or []
@@ -443,7 +523,7 @@ class CvvDashboardApi:
             result["didactics"] = []
 
         # --- Note disciplinari ---------------------------------------------
-        notes_body, _, _ = await self._get_year_bound("notes/all")
+        notes_body, _, result["notes_anno"] = await self._get_year_bound("notes/all")
         result["notes"] = _flatten_notes(notes_body)
 
         # --- Assenze, ritardi e uscite (solo lettura) ----------------------
@@ -465,13 +545,23 @@ class CvvDashboardApi:
         result["assenze_stato"] = "ok" if valide else "errore"
 
         # --- Bacheca (globale: sta sempre sul server corrente) -------------
-        nb_status, nb_body = await self._get(
-            self.server, f"/rest/v1/students/{self.student_id}/noticeboard", self.token
-        )
+        try:
+            async with asyncio.timeout(TIMEOUT_BACHECA):
+                nb_status, nb_body = await self._get(
+                    self.server,
+                    f"/rest/v1/students/{self.student_id}/noticeboard",
+                    self.token,
+                )
+        except TimeoutError:
+            nb_status = nb_body = None
         nb_items = nb_body.get("items") if (nb_status == 200 and isinstance(nb_body, dict)) else None
-        nb_valida = isinstance(nb_items, list)
+        # una sola voce malformata rende non valida tutta la risposta
+        nb_valida = isinstance(nb_items, list) and all(map(_comunicazione_valida, nb_items))
         result["noticeboard"] = nb_items if nb_valida else []
-        # elenco vuoto ma valido (ok) o richiesta fallita (errore): vedi il coordinatore
+        for voce in result["noticeboard"]:
+            voce["attachments"] = voce.get("attachments") or []
+        # elenco vuoto ma valido (ok) o risposta fallita o non valida (errore):
+        # vedi il coordinatore
         result["noticeboard_stato"] = "ok" if nb_valida else "errore"
         await self._aggiungi_testi(result["noticeboard"])
 
@@ -486,8 +576,10 @@ class CvvDashboardApi:
                 f"/rest/v1/students/{self.student_id}/agenda/all/{anno}0901/{anno + 1}0831",
                 self._token_per(host),
             )
-            if ag_status == 200 and isinstance(ag_body, dict):
-                result["agenda"] = ag_body.get("agenda", [])
+            if ag_status == 200:
+                result["agenda"] = eventi_rest(
+                    _righe_valide(ag_body, "agenda", _evento_valido)
+                )
 
         return result
 
@@ -514,7 +606,7 @@ class CvvDashboardApi:
         )
         if status in (401, 403, 404):
             return "non_disponibile", []
-        if status != 200 or not isinstance(body, (dict, list)):
+        if status != 200 or not lezioni_valide(body):
             _LOGGER.debug("Lezioni: richiesta fallita (%s)", status)
             return "errore", []
         return "ok", normalizza_lezioni(body)
@@ -607,12 +699,17 @@ class CvvDashboardApi:
                 _LOGGER.debug("Lettura comunicazione %s fallita su %s: %s", pub, host, err)
                 continue
             except ValueError:
+                _LOGGER.warning("Comunicazione %s: la risposta non e' JSON", pub)
                 continue
 
-            testo = (body.get("item") or {}).get("text")
-            if testo is not None:
+            # HTTP 200 non garantisce la forma: si controlla ogni livello.
+            item = body.get("item") if isinstance(body, dict) else None
+            testo = item.get("text") if isinstance(item, dict) else None
+            if isinstance(testo, str):
                 self._testi[chiave] = testo
                 return testo
+            # nel log niente della risposta: puo' contenere testo privato
+            _LOGGER.warning("Comunicazione %s: risposta senza un testo valido", pub)
         return None
 
     async def _aggiungi_testi(self, comunicazioni: list) -> None:
@@ -624,6 +721,8 @@ class CvvDashboardApi:
         dell'aggiornamento automatico.
         """
         scaricati = 0
+        orologio = asyncio.get_running_loop()
+        scadenza = orologio.time() + TIMEOUT_TESTI
         for c in comunicazioni[:TESTI_COMUNICAZIONI]:
             chiave = str(c.get("pubId"))
             if chiave in self._testi:
@@ -631,7 +730,19 @@ class CvvDashboardApi:
                 continue
             if not c.get("readStatus") or scaricati >= TESTI_PER_CICLO:
                 continue
-            testo = await self.leggi_comunicazione(c.get("evtCode"), c.get("pubId"))
+            adesso = orologio.time()
+            if adesso >= scadenza:
+                continue
+            # l'errore di un testo resta su quella comunicazione
+            try:
+                async with asyncio.timeout_at(min(adesso + TIMEOUT_TESTO, scadenza)):
+                    testo = await self.leggi_comunicazione(c.get("evtCode"), c.get("pubId"))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Testo della comunicazione %s non disponibile (%s)",
+                    chiave, type(err).__name__,
+                )
+                continue
             if testo is not None:
                 c["text"] = testo
                 scaricati += 1

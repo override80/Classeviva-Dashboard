@@ -21,12 +21,13 @@ Puoi anche usare il [collegamento My Home Assistant](https://my.home-assistant.i
 2. Seleziona **Aggiungi integrazione**.
 3. Cerca **CVV Dashboard**.
 4. Inserisci il nome utente e la password di ClasseViva.
-5. Lascia l'anno su **Ultimo** per usare l'anno scolastico in corso. Potrai cambiarlo dopo.
+5. Lascia l'anno su **Ultimo** per usare l'ultimo anno scolastico che ClasseViva elenca per l'account. L'integrazione controlla i voti per capire se quell'anno è iniziato e può usare l'anno precedente se la richiesta dei voti viene rifiutata. **Ultimo** è un'impostazione dell'integrazione, distinta da **Automatico** nel menu della card (che seleziona l'anno della data di oggi, oppure l'ultimo anno del menu). Vedi [Scegli l'anno scolastico](../guide/school-year.md). Potrai cambiarlo dopo.
 6. Lascia il server su **web.spaggiari.eu**. Per una scuola di San Marino, seleziona **web.spaggiari.sm**. Il server `.sm` non è ancora stato provato con un account reale. Potrai cambiare il server dopo.
 
-Ogni configurazione usa un solo server. Non legge insieme i dati del portale `.eu` e del portale `.sm`. Il server scelto rende disponibili solo i dati di quel portale. La scelta non cambia in base allo studente. I portali non si uniscono.
+    Ogni configurazione usa un solo server. Non legge insieme i dati del portale `.eu` e del portale `.sm`. Il server scelto rende disponibili solo i dati di quel portale. La scelta non cambia in base allo studente. I portali non si uniscono.
 
-Se gli studenti usano portali diversi, aggiungi l'integrazione una volta per ogni portale. Usa l'account di quel portale e scegli il server giusto in ogni configurazione.
+    Se gli studenti usano portali diversi, aggiungi l'integrazione una volta per ogni portale. Usa l'account di quel portale e scegli il server giusto in ogni configurazione.
+
 7. Invia il modulo e attendi che Home Assistant verifichi l'account.
 
 Home Assistant salva nome utente e password. CVV Dashboard conserva il token di accesso in memoria e lo rinnova quando scade. I dati si aggiornano ogni 30 minuti.
@@ -46,4 +47,4 @@ Attiva questa opzione su una sola istanza. Il pannello può mostrare tutti gli s
 
 Apri HACS, seleziona **CVV Dashboard** e installa l'aggiornamento disponibile. Riavvia Home Assistant quando HACS te lo chiede.
 
-Alcune release possono mostrare un **!** giallo prima del nome dello studente quando HACS segnala un aggiornamento per questo repository. Seleziona il simbolo per aprire CVV Dashboard in HACS. Il simbolo non installa l'aggiornamento.
+In una versione che supporta questa funzione, un **!** giallo può comparire prima del nome dello studente. Significa che HACS segnala un aggiornamento di CVV Dashboard. Seleziona il simbolo per aprire la pagina Aggiornamenti di Home Assistant in **Impostazioni > Aggiornamenti** (`/config/updates`). Il simbolo non installa l'aggiornamento. Il simbolo compare solo se HACS è installato, se HACS segnala un aggiornamento e se l'utente Home Assistant ha i diritti di amministratore.

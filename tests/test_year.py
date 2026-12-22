@@ -26,6 +26,8 @@ class _Coordinator:
     def __init__(self, hass, logger, **kwargs):
         self.hass = hass
         self.data = None
+        self.config_entry = None
+        self.last_update_success = True
 
 
 class _CoordinatorEntity:
@@ -157,7 +159,7 @@ class _Account:
 
         async def get(host, path, token):
             for risorsa in ("grades", "didactics", "notes/all", "absences/details",
-                            "noticeboard", "agenda"):
+                            "noticeboard", "agenda", "lessons"):
                 if f"/{risorsa}" in path:
                     self.rest.append((host, risorsa))
                     return self.risposte.get((host, risorsa), (404, {}))
@@ -182,6 +184,175 @@ class _Account:
 
     def server_chiamati(self):
         return {host for host, _ in self.rest + self.portale}
+
+
+class AgendaDateTests(unittest.TestCase):
+    """The sensor and the card get only the REST events with a real date."""
+
+    def test_mixed_rest_answer(self):
+        account = _Account()
+        account.risposte[(NOW, "agenda")] = (200, {"agenda": [
+            {"evtDatetimeBegin": "2026-10-06T08:00:00"},
+            {"evtDatetimeBegin": "2026-11-31T08:00:00"},
+            {"evtDatetimeBegin": "abc"},
+        ]})
+        account.aggiorna()
+        attributi = sensor.AgendaSensor(account.coordinator, "entry").extra_state_attributes
+        scheda = account.card()["entita"]["agenda"]["attributes"]
+        for voci in (attributi["items"], scheda["items"]):
+            self.assertEqual([v["inizio"] for v in voci], ["2026-10-06T08:00:00"])
+
+
+class LessonReadTests(unittest.TestCase):
+    """A malformed lesson answer is a failed read, not an empty list."""
+
+    BUONA = {"lessons": [{"evtDate": "2026-12-11", "subjectDesc": "Materia"}]}
+
+    def _leggi(self, account, body):
+        account.risposte[(NOW, "lessons")] = (200, body)
+        return account.aggiorna()
+
+    def _sensore(self, account):
+        return sensor.LessonsSensor(account.coordinator, "entry").extra_state_attributes
+
+    def test_malformed_answer_keeps_the_last_good_list(self):
+        account = _Account()
+        buone = self._leggi(account, self.BUONA)["lezioni"]
+        self.assertEqual(len(buone), 1)
+        for body in ({"error": "x"}, {"lessons": "x"}, [1], "x"):
+            data = self._leggi(account, body)
+            self.assertEqual(data["lezioni"], buone, body)
+            self.assertEqual(data["lezioni_stato"], "errore", body)
+            attributi = self._sensore(account)
+            self.assertEqual((attributi["anno"], attributi["stato"]), (2026, "errore"))
+
+    def test_valid_empty_list_replaces_the_old_list(self):
+        for body in ([], {"lessons": []}):
+            account = _Account()
+            self._leggi(account, self.BUONA)
+            data = self._leggi(account, body)
+            self.assertEqual(data["lezioni"], [])
+            self.assertEqual(data["lezioni_stato"], "ok")
+
+    def test_change_of_the_data_year_keeps_the_lessons(self):
+        account = _Account()
+        buone = self._leggi(account, self.BUONA)["lezioni"]
+        account.coordinator.data["anno_dati"] = 2025
+        self.assertEqual(self._leggi(account, {"error": "x"})["lezioni"], buone)
+
+    def test_lessons_of_another_year_are_not_kept(self):
+        account = _Account()
+        self._leggi(account, self.BUONA)
+        account.coordinator.api.newest_yy = 2027
+        self.assertEqual(self._leggi(account, {"error": "x"})["lezioni"], [])
+
+
+class SavedAgendaTests(unittest.TestCase):
+    """A failed web read keeps the last valid agenda."""
+
+    EVENTO = {"evento_id": 1, "start": "2026-10-06T08:00:00", "tipo": "nota"}
+
+    def _account(self):
+        account = _Account()
+        account.risposte[(NOW, "agenda")] = (200, {"agenda": []})
+        account.pagine[(NOW, "agenda")] = [self.EVENTO]
+        return account
+
+    def test_failed_web_read_keeps_the_saved_agenda(self):
+        account = self._account()
+        prima = account.aggiorna()
+        del account.pagine[(NOW, "agenda")]
+        for _ in range(2):
+            dati = account.aggiorna()
+            self.assertEqual(dati["agenda_stato"], "errore")
+            for campo in ("agenda", "agenda_anno", "agenda_fonte"):
+                self.assertEqual(dati[campo], prima[campo])
+
+    def test_valid_empty_web_read_clears_the_saved_agenda(self):
+        account = self._account()
+        account.aggiorna()
+        account.pagine[(NOW, "agenda")] = []
+        account.pagine[(OLD, "agenda")] = []
+        dati = account.aggiorna()
+        self.assertEqual(dati["agenda_stato"], "ok")
+        self.assertEqual(dati["agenda"], [])
+
+
+class StaleStatusTests(unittest.TestCase):
+    """The card data marks Agenda and homework rows that are not current."""
+
+    EVENTO = {"evento_id": 1, "start": "2026-10-06T08:00:00", "tipo": "nota"}
+    COMPITO = {"evtId": 5, "expiryDate": "2026-10-07"}
+
+    def _account(self):
+        account = _Account()
+        account.risposte[(NOW, "agenda")] = (200, {"agenda": []})
+        account.pagine[(NOW, "agenda")] = [self.EVENTO]
+        self.compiti = {"stato": "ok", "compiti": [self.COMPITO], "anno": "2026/2027",
+                        "fonte": NOW}
+
+        async def leggi_compiti(piani, student_id):
+            return self.compiti
+
+        account.coordinator.web.async_fetch_compiti = leggi_compiti
+        return account
+
+    def _stati(self, account):
+        entita = account.card()["entita"]
+        return {chiave: entita[chiave]["attributes"] for chiave in ("agenda", "compiti")}
+
+    def _sensore(self, account):
+        return sensor.AgendaSensor(account.coordinator, "entry").extra_state_attributes
+
+    def test_failed_reads_keep_the_rows_and_mark_them(self):
+        account = self._account()
+        account.aggiorna()
+        prima, prima_sensore = self._stati(account), self._sensore(account)
+        del account.pagine[(NOW, "agenda")]
+        self.compiti = None
+        account.aggiorna()
+        dopo = self._stati(account)
+        for chiave in ("agenda", "compiti"):
+            self.assertEqual(prima[chiave]["stato_dati"], "ok", chiave)
+            self.assertEqual(dopo[chiave]["stato_dati"], "errore", chiave)
+            for campo in ("items", "anno", "fonte"):
+                self.assertEqual(dopo[chiave][campo], prima[chiave][campo], (chiave, campo))
+        # only the status changes in the sensor: this change redraws the card
+        sensore = self._sensore(account)
+        self.assertEqual((prima_sensore["stato_dati"], sensore["stato_dati"]), ("ok", "errore"))
+        self.assertEqual(sensore["items"], prima_sensore["items"])
+
+        account.pagine[(NOW, "agenda")] = [self.EVENTO]
+        self.compiti = {"stato": "ok", "compiti": [self.COMPITO], "anno": "2026/2027"}
+        account.aggiorna()
+        self.assertEqual({v["stato_dati"] for v in self._stati(account).values()}, {"ok"})
+        self.assertEqual(self._sensore(account)["stato_dati"], "ok")
+
+    def test_failed_reads_without_saved_rows(self):
+        account = self._account()
+        del account.pagine[(NOW, "agenda")]
+        self.compiti = None
+        account.aggiorna()
+        for chiave, attributi in self._stati(account).items():
+            self.assertEqual((attributi["stato_dati"], attributi["items"]), ("errore", []), chiave)
+
+    def test_failed_full_refresh_marks_the_saved_rows(self):
+        account = self._account()
+        account.aggiorna()
+        account.coordinator.last_update_success = False
+        for chiave, attributi in self._stati(account).items():
+            self.assertEqual(attributi["stato_dati"], "errore", chiave)
+            self.assertTrue(attributi["items"], chiave)
+
+    def test_failed_agenda_read_marks_the_homework_from_the_agenda(self):
+        account = self._account()
+        account.pagine[(NOW, "agenda")] = [
+            {"evento_id": 2, "start": "2026-10-08T08:00:00", "tipo": "compiti"}
+        ]
+        account.aggiorna()
+        del account.pagine[(NOW, "agenda")]
+        account.aggiorna()
+        self.assertEqual(self._stati(account)["compiti"]["stato_dati"], "errore")
 
 
 class SharedFirstReadTests(unittest.TestCase):
@@ -217,9 +388,7 @@ class Login422Tests(unittest.TestCase):
         self.modulo = _MODULI["coordinator"]
         self.api = _MODULI["api"]
 
-    def _aggiorna(self, ora, errore):
-        """Un aggiornamento con un coordinatore nuovo, come nei tentativi di avvio."""
-        c = self.modulo.CvvDashboardCoordinator(self.hass, "user", "password")
+    def _aggiorna_coord(self, c, ora, errore):
         c.api.async_fetch = mock.AsyncMock(side_effect=errore)
         with mock.patch.object(self.modulo.time, "monotonic", return_value=ora):
             try:
@@ -230,8 +399,17 @@ class Login422Tests(unittest.TestCase):
                 return "riprova"
         return "ok"
 
-    def _rifiuto(self, ora):
-        return self._aggiorna(ora, self.api.CvvDashboardLoginRifiutato("422"))
+    def _aggiorna(self, ora, errore, retry_scope="entry-a"):
+        """Un aggiornamento con un coordinatore nuovo, come nei tentativi di avvio."""
+        c = self.modulo.CvvDashboardCoordinator(
+            self.hass, "user", "password", retry_scope=retry_scope
+        )
+        return self._aggiorna_coord(c, ora, errore)
+
+    def _rifiuto(self, ora, retry_scope="entry-a"):
+        return self._aggiorna(
+            ora, self.api.CvvDashboardLoginRifiutato("422"), retry_scope
+        )
 
     def test_the_password_is_asked_only_after_a_long_run_of_422(self):
         ore = 3 * 3600
@@ -246,6 +424,120 @@ class Login422Tests(unittest.TestCase):
         errore = self.api.CvvDashboardApiError("offline")
         self.assertEqual(self._aggiorna(60, errore), "riprova")
         self.assertEqual(self._rifiuto(4 * 3600), "riprova")
+
+    def test_temporary_year_coordinator_shares_its_entry_timer(self):
+        base = self.modulo.CvvDashboardCoordinator(
+            self.hass, "user", "password", retry_scope="entry-a"
+        )
+        year = self.modulo.CvvDashboardCoordinator(
+            self.hass,
+            "user",
+            "password",
+            2025,
+            condiviso=base,
+            retry_scope="entry-a",
+        )
+        ore = 3 * 3600
+        errore = self.api.CvvDashboardLoginRifiutato("422")
+        self.assertEqual(self._aggiorna_coord(base, 100, errore), "riprova")
+        self.assertEqual(self._aggiorna_coord(year, 100 + ore, errore), "password")
+
+    def _voce(self, retry_scope):
+        """A main coordinator with its entry, and one on-demand year of it."""
+        base = self.modulo.CvvDashboardCoordinator(
+            self.hass, "user", "password", retry_scope=retry_scope
+        )
+        base.config_entry = mock.Mock()
+        year = self.modulo.CvvDashboardCoordinator(
+            self.hass, "user", "password", 2025, condiviso=base,
+            retry_scope=retry_scope,
+        )
+        return base, year
+
+    def _richiesta(self, c, ora, errore):
+        """The path of async_refresh: _async_update_data."""
+        c.api.async_fetch = mock.AsyncMock(side_effect=errore)
+        with mock.patch.object(self.modulo.time, "monotonic", return_value=ora):
+            try:
+                asyncio.run(c._async_update_data())
+            except self.modulo.ConfigEntryAuthFailed:
+                return "password"
+            except self.modulo.UpdateFailed:
+                return "riprova"
+        return "ok"
+
+    def test_an_on_demand_year_starts_reauth_for_its_entry_only(self):
+        ore = 3 * 3600
+        errore = self.api.CvvDashboardLoginRifiutato("422")
+        base_a, year_a = self._voce("entry-a")
+        base_b, _ = self._voce("entry-b")
+        self.assertEqual(self._richiesta(base_a, 100, errore), "riprova")
+        self.assertEqual(self._richiesta(base_b, 200, errore), "riprova")
+        base_a.config_entry.async_start_reauth.assert_not_called()
+
+        self.assertEqual(self._richiesta(year_a, 100 + ore, errore), "password")
+
+        base_a.config_entry.async_start_reauth.assert_called_once_with(self.hass)
+        base_b.config_entry.async_start_reauth.assert_not_called()
+        self.assertEqual(
+            self.hass.data["cvv_dashboard_primo_422"],
+            {"entry-a": 100, "entry-b": 200},
+        )
+        # The main coordinator sees the same expired deadline. It does not wait again.
+        self.assertEqual(self._richiesta(base_a, 101 + ore, errore), "password")
+
+    def test_an_error_of_an_on_demand_year_keeps_the_deadline(self):
+        ore = 3 * 3600
+        rifiuto = self.api.CvvDashboardLoginRifiutato("422")
+        for errore in (self.api.CvvDashboardApiError("offline"), TimeoutError()):
+            with self.subTest(errore=type(errore).__name__):
+                self.hass.data = {}
+                base, year = self._voce("entry-a")
+                self.assertEqual(self._richiesta(base, 100, rifiuto), "riprova")
+                self.assertEqual(self._richiesta(year, 100 + ore, errore), "riprova")
+                self.assertEqual(self._richiesta(base, 101 + ore, rifiuto), "password")
+                base.config_entry.async_start_reauth.assert_not_called()
+
+    def test_401_and_403_of_an_on_demand_year_start_reauth(self):
+        for status in ("401", "403"):
+            with self.subTest(status=status):
+                base, year = self._voce("entry-a")
+                errore = self.api.CvvDashboardAuthError(status)
+                self.assertEqual(self._richiesta(year, 0, errore), "password")
+                base.config_entry.async_start_reauth.assert_called_once_with(self.hass)
+
+    def test_entries_with_the_same_credentials_keep_separate_timers(self):
+        ore = 3 * 3600
+        self.assertEqual(self._rifiuto(100, "entry-a"), "riprova")
+        self.assertEqual(self._rifiuto(200, "entry-b"), "riprova")
+
+        errore = self.api.CvvDashboardApiError("offline")
+        self.assertEqual(self._aggiorna(300, errore, "entry-a"), "riprova")
+        self.assertEqual(self._rifiuto(100 + ore, "entry-a"), "riprova")
+        self.assertEqual(self._rifiuto(200 + ore, "entry-b"), "password")
+
+        timer = self.hass.data["cvv_dashboard_primo_422"]
+        self.assertEqual(set(timer), {"entry-a"})
+        self.assertNotIn("user", repr(timer))
+        self.assertNotIn("password", repr(timer))
+
+    def test_401_and_403_reset_the_timer_for_the_entry(self):
+        for status in ("401", "403"):
+            with self.subTest(status=status):
+                self.hass.data = {}
+                self.assertEqual(self._rifiuto(100), "riprova")
+                errore = self.api.CvvDashboardAuthError(status)
+                self.assertEqual(self._aggiorna(101, errore), "password")
+                self.assertEqual(self._rifiuto(4 * 3600), "riprova")
+
+    def test_removing_an_entry_clears_only_its_timer(self):
+        self.assertEqual(self._rifiuto(100, "entry-a"), "riprova")
+        self.assertEqual(self._rifiuto(200, "entry-b"), "riprova")
+
+        self.modulo._rimuovi_timer_422(self.hass, "entry-a")
+        self.assertEqual(self.hass.data["cvv_dashboard_primo_422"], {"entry-b": 200})
+        self.modulo._rimuovi_timer_422(self.hass, "entry-b")
+        self.assertNotIn("cvv_dashboard_primo_422", self.hass.data)
 
     def test_wrong_credentials_ask_the_password_at_once(self):
         errore = self.api.CvvDashboardAuthError("401")
@@ -303,6 +595,71 @@ class FailedRequestTests(unittest.TestCase):
 class NoticeboardStateTests(unittest.TestCase):
     def _bacheca(self, account):
         return account.card()["entita"]["bacheca"]
+
+    def test_a_malformed_item_keeps_the_last_good_list_and_other_data(self):
+        buona = {"pubDT": "2026-10-07T08:00:00", "cntTitle": "Nuovo", "pubId": 2}
+        for voci in (
+            [None], ["testo"], [7], [[]], [buona, None],
+            # also after the notices that get a text
+            [dict(buona) for _ in range(31)] + [None],
+            [{**buona, "pubDT": 20261007}], [{**buona, "cntTitle": 7}],
+            [{**buona, "attachments": "x"}], [{**buona, "attachments": {}}],
+            [{**buona, "attachments": [None]}],
+        ):
+            with self.subTest(voci=voci[-2:]):
+                account = _Account()
+                account.aggiorna()
+                account.pagine[(NOW, "voti")] = _pagina_voti("8")
+                account.risposte[(NOW, "noticeboard")] = (200, {"items": voci})
+                data = account.aggiorna()
+                bacheca = self._bacheca(account)
+                self.assertTrue(data["voti"])
+                self.assertEqual(data["noticeboard_stato"], "errore")
+                self.assertEqual([c["pubId"] for c in data["noticeboard"]], [1])
+                self.assertEqual(bacheca["state"], 1)
+                self.assertTrue(bacheca["attributes"]["obsoleto"])
+
+    def test_a_malformed_first_answer_is_marked_and_a_valid_one_replaces_it(self):
+        account = _Account()
+        account.risposte[(NOW, "noticeboard")] = (200, {"items": [None]})
+        account.aggiorna()
+        self.assertEqual(self._bacheca(account)["attributes"]["stato_dati"], "errore")
+        account.risposte[(NOW, "noticeboard")] = (200, {"items": [{
+            "pubId": 2, "pubDT": "2026-10-07T08:00:00",
+        }]})
+        account.aggiorna()
+        bacheca = self._bacheca(account)
+        self.assertEqual([i["pub_id"] for i in bacheca["attributes"]["items"]], [2])
+        self.assertFalse(bacheca["attributes"]["obsoleto"])
+
+    def test_null_fields_of_a_notice_are_valid(self):
+        account = _Account()
+        account.risposte[(NOW, "noticeboard")] = (200, {"items": [
+            {"pubId": 2, "pubDT": "2026-10-07T08:00:00", "cntTitle": None, "attachments": None},
+            {"pubId": 3, "pubDT": None},
+        ]})
+        data = account.aggiorna()
+        bacheca = self._bacheca(account)
+        self.assertEqual(data["noticeboard_stato"], "ok")
+        self.assertEqual(len(data["noticeboard"]), 2)
+        self.assertEqual(bacheca["attributes"]["items"][0]["allegati"], [])
+
+    def test_a_noticeboard_without_answer_does_not_stop_the_other_data(self):
+        account = _Account()
+        account.pagine[(NOW, "voti")] = _pagina_voti("8")
+        get = account.coordinator.api._get
+
+        async def lento(host, path, token):
+            if path.endswith("/noticeboard"):
+                await asyncio.sleep(60)
+            return await get(host, path, token)
+
+        account.coordinator.api._get = lento
+        with mock.patch.object(_MODULI["api"], "TIMEOUT_BACHECA", 0.01):
+            data = account.aggiorna()
+        self.assertTrue(data["voti"])
+        self.assertTrue(data["assenze"])
+        self.assertEqual(data["noticeboard_stato"], "errore")
 
     def test_a_valid_answer_shows_the_notices_and_the_unread_count(self):
         account = _Account()
@@ -461,6 +818,96 @@ class YearNotStartedTests(unittest.TestCase):
         self.assertEqual(account.card()["anno"], 2026)
 
 
+class SectionYearTests(unittest.TestCase):
+    """A section of the previous year does not stay under the current year."""
+
+    def _fallback(self):
+        account = YearNotStartedTests._account(self)
+        account.aggiorna()
+        self.assertEqual(account.card()["anno"], 2025)
+        return account
+
+    def _voti_del_sensore(self, account):
+        return sensor.GradesSensor(account.coordinator, "entry").extra_state_attributes
+
+    def test_current_data_removes_the_grades_of_the_previous_year(self):
+        for risorsa, errore in (
+            ("agenda", 422), ("agenda", 503), ("absences/details", 422),
+        ):
+            with self.subTest(risorsa=risorsa, errore=errore):
+                account = self._fallback()
+                account.risposte[(NOW, "grades")] = (errore, {})
+                account.risposte[(NOW, risorsa)] = _risposte()[(NOW, risorsa)]
+                # the second update must not bring back the retained data
+                for _ in range(2):
+                    data = account.aggiorna()
+                    self.assertEqual(data["anno_dati"], 2026)
+                    for chiave in ("voti", "grades", "media", "note_web", "compiti",
+                                   "didactics"):
+                        self.assertFalse(data.get(chiave), chiave)
+                    attributi = self._voti_del_sensore(account)
+                    self.assertEqual(attributi["anno"], "2026/2027")
+                    self.assertEqual(attributi["items"], [])
+                    card = account.card()
+                    self.assertEqual(card["anno"], 2026)
+                    self.assertEqual(card["entita"]["voti"]["state"], 0)
+
+    def test_the_selected_previous_year_has_only_its_data(self):
+        account = self._fallback()
+        account.risposte[(NOW, "agenda")] = _risposte()[(NOW, "agenda")]
+        account.aggiorna()
+        base = account.coordinator
+        passato = _MODULI["coordinator"].CvvDashboardCoordinator(
+            base.hass, "user", "password", 2025, condiviso=base
+        )
+        passato.api._get = base.api._get
+        account.rest.clear()
+        account.portale.clear()
+        passato.data = asyncio.run(passato._scarica_dati())
+        # the noticeboard is global: it is always on the current server
+        self.assertEqual(
+            {host for host, risorsa in account.rest if risorsa != "noticeboard"}, {OLD}
+        )
+        self.assertEqual({host for host, _ in account.portale}, {OLD})
+        card = sensor.card_data(passato, "entry:2025")
+        self.assertEqual(card["anno"], 2025)
+        voti = card["entita"]["voti"]["attributes"]["items"]
+        self.assertEqual([v["data"] for v in voti], ["2025-10-23"])
+        self.assertEqual(card["entita"]["agenda"]["attributes"]["items"], [])
+        corrente = account.card()
+        self.assertEqual(corrente["anno"], 2026)
+        self.assertEqual(corrente["entita"]["voti"]["attributes"]["items"], [])
+        self.assertEqual(len(corrente["entita"]["agenda"]["attributes"]["items"]), 1)
+
+
+class NoticeDetailUpdateTests(unittest.TestCase):
+    """A malformed notice detail does not stop the update."""
+
+    def test_other_notice_and_other_sections_still_update(self):
+        account = _Account()
+        account.risposte[(NOW, "noticeboard")] = (200, {"items": [
+            {"pubDT": "2026-10-05T08:00:00", "cntTitle": titolo, "pubId": numero,
+             "readStatus": True}
+            for numero, titolo in enumerate(("Uno", "Due"), 1)
+        ]})
+        corpi = {"1": {"item": "private"}, "2": {"item": {"text": "testo"}}}
+
+        def post(url, headers=None):
+            risposta = _RispostaPortale("")
+            risposta.json = mock.AsyncMock(return_value=corpi[url.split("/")[-2]])
+            return risposta
+
+        account.coordinator.api._session = types.SimpleNamespace(post=post)
+        data = account.aggiorna()
+        self.assertEqual(
+            [(c["cntTitle"], c.get("text")) for c in data["noticeboard"]],
+            [("Uno", None), ("Due", "testo")],
+        )
+        self.assertEqual(data["noticeboard_stato"], "ok")
+        self.assertEqual(data["assenze_stato"], "ok")
+        self.assertEqual(len(data["assenze"]), 1)
+
+
 class AbsenceStateTests(unittest.TestCase):
     CHIAVE = (NOW, "absences/details")
 
@@ -528,6 +975,61 @@ class SelectedYearTests(unittest.TestCase):
         account.aggiorna()
         self.assertEqual(account.card()["anno"], 2025)
         self.assertIn((OLD, "voti"), account.portale)
+        self.assertNotIn((NOW, "voti"), account.portale)
+
+    def _fisso(self, anno):
+        account = _Account()
+        account.coordinator.anno = account.coordinator.api.anno = anno
+        account.coordinator.api.login = mock.AsyncMock()
+        return account
+
+    def test_a_confirmed_current_year_uses_the_current_server(self):
+        account = self._fisso(2026)
+        account.aggiorna()
+        self.assertEqual(account.server_chiamati(), {NOW})
+        account.coordinator.api.login.assert_not_awaited()
+
+    def test_an_unconfirmed_year_sends_no_data_request(self):
+        fallito = _MODULI["coordinator"].UpdateFailed
+        for anno, newest in ((2025, None), (2026, None), (2027, 2026)):
+            with self.subTest(anno=anno, newest=newest):
+                account = self._fisso(anno)
+                account.coordinator.api.newest_yy = newest
+                with self.assertRaises(fallito):
+                    account.aggiorna()
+                self.assertEqual(account.server_chiamati(), set())
+                # The login reads the portfolio again.
+                account.coordinator.api.login.assert_awaited_once()
+
+    def test_a_failed_year_check_keeps_the_data_and_the_first_read_records(self):
+        account = self._fisso(2025)
+        account.pagine[(OLD, "voti")] = _pagina_voti("7")
+        prima = account.aggiorna()
+        registro = account.coordinator.hass.data["cvv_dashboard_prima_lettura"]
+        tracker = dict(registro)
+        data_voto = prima["voti"][0]["data"]
+        account.coordinator.api.newest_yy = None
+        with mock.patch.object(
+            _MODULI["first_read"].PrimaLettura, "async_aggiorna"
+        ) as aggiorna:
+            with self.assertRaises(_MODULI["coordinator"].UpdateFailed):
+                account.aggiorna()
+        aggiorna.assert_not_called()
+        self.assertEqual(registro, tracker)
+        self.assertIs(account.coordinator.data, prima)
+        self.assertEqual(account.coordinator.data["voti"][0]["data"], data_voto)
+
+    def test_a_later_portfolio_answer_makes_the_year_available(self):
+        account = self._fisso(2025)
+        api = account.coordinator.api
+        api.newest_yy = None
+
+        async def login():
+            api.newest_yy = 2026
+
+        api.login = login
+        account.aggiorna()
+        self.assertEqual(account.server_chiamati(), {OLD, NOW})
         self.assertNotIn((NOW, "voti"), account.portale)
 
 

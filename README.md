@@ -35,11 +35,12 @@ più pagine. La card trova da sola le entità dell'integrazione: non serve indic
 | **Scrutini** | Pagelle e pagellini pubblicati, scaricabili |
 | **Compiti** | Compiti assegnati, raggruppati per giorno |
 | **Assenze e Ritardi** | Assenze, ritardi e uscite dell'anno, dalla più recente; verde se giustificate, rosso se da giustificare (in sola lettura) |
-| **Colloqui** | Slot di ricevimento dei docenti per oggi e i 27 giorni dopo, in sola lettura (account genitore). Un colloquio prenotato mostra lo stato **Prenotato**; aprendo la riga compaiono i dettagli che il registro restituisce (docente, materia, data, orario, luogo, modalità). Link della riunione e messaggi compaiono solo se il registro li restituisce. |
+| **Colloqui** | Slot di ricevimento dei docenti per oggi e i 27 giorni dopo, in sola lettura (account genitore). Un colloquio prenotato mostra lo stato **Prenotato**; aprendo la riga compaiono i dettagli che il registro restituisce (docente, materia, data, orario, luogo, modalità). Link della riunione e messaggi compaiono solo se il registro li restituisce. Se la lettura non riesce, le righe salvate restano visibili con un avviso e sono segnate come non aggiornate. |
 
 Il colore va in modo continuo dal rosso al verde in base al voto, con animazioni di
-ingresso e un layout che si adatta alla larghezza della card. Sotto i 460 px le schede
-mostrano le sole icone.
+ingresso e un layout che si adatta alla larghezza della card. Quando la card è larga da
+301 a 460 px, le schede mostrano le icone e solo la scheda attiva mostra anche il nome.
+A 300 px e meno le schede mostrano le sole icone.
 
 ## Novità dall'inizio
 
@@ -123,7 +124,7 @@ Home Assistant e aggiungi l'integrazione come al punto 3.
 |---|---|
 | Username | email o codice utente del registro |
 | Password | password del registro (salvata solo in Home Assistant) |
-| Seleziona Anno | `Ultimo` per l'anno in corso (l'anno concluso solo se il registro non ha ancora avviato quello nuovo), oppure un anno preciso |
+| Seleziona Anno | `Ultimo` (impostazione dell'integrazione) usa l'ultimo anno elencato da ClasseViva per l'account e controlla i voti per capire se è iniziato (usa l'anno precedente solo se la richiesta dei voti viene rifiutata, ad esempio errore 422), oppure un anno preciso. È distinto dalla voce `Automatico` della card |
 | Server | `web.spaggiari.eu` (predefinito) oppure `web.spaggiari.sm` per una scuola di San Marino. Il server `.sm` non è ancora stato provato con un account reale. Si può cambiare in *Configura* |
 
 Ogni configurazione usa **un solo server**. Non legge insieme i dati dei portali `.eu` e `.sm`.
@@ -148,8 +149,14 @@ istanza crea un dispositivo distinto).
   il login: non devi fare niente e non devi mai inserire un token. I dati si aggiornano ogni 30 minuti.
 - Il token resta solo in memoria. In Home Assistant si salvano soltanto utente e password.
 - Se la password è cambiata sul registro, il login non riesce più: parte la riautenticazione descritta qui sotto.
-- A volte il registro risponde 422 al login anche con la password giusta. L'integrazione riprova da sola e
-  chiede la password solo se il 422 dura da 3 ore.
+- A volte il registro risponde 422 al login anche con la password giusta. Durante gli **aggiornamenti dei dati**
+  (quello al caricamento dell'istanza, quelli periodici e **Aggiorna**) l'integrazione riprova e chiede la
+  password al primo aggiornamento in cui il 422 dura da almeno 3 ore.
+- Le 3 ore **non valgono nei moduli** che controllano l'account (aggiunta dell'integrazione,
+  *Riautenticazione* e *Configura* quando cambi password, anno o server): qui un 422 dà subito l'errore
+  *Credenziali errate o account bloccato*. Un solo 422 in un modulo non dimostra che la password sia sbagliata.
+- Il conteggio delle 3 ore è separato per ogni istanza configurata e resta solo in memoria: riavviando
+  Home Assistant si azzera e riparte dal 422 successivo.
 
 ### Cambiare password, anno o server
 
@@ -176,7 +183,7 @@ Opzioni comuni:
 |---|---|---|
 | `vista` | `medie`, `voti`, `bacheca`, `agenda`, `note`, `scrutini`, `compiti`, `assenze`, `colloqui`, `combo` | `combo` |
 | `account` | parte studente dell'entity_id, se hai più studenti; la card usa solo i sensori con esattamente questa parte | — |
-| `anno_scolastico` | anno configurato, ad esempio `"26/27"` | più recente |
+| `anno_scolastico` | anno configurato, ad esempio `"26/27"` | `Automatico` (anno di oggi se nel menu, altrimenti il più recente) |
 | `titolo` | testo dell'intestazione (`""` per nasconderla) | nome dello studente |
 | `animazioni` | `true` / `false` | `true` |
 | `selettore_anno` | `true` / `false`: mostra il menu per cambiare anno | `true` |
@@ -187,13 +194,17 @@ Opzioni comuni:
 In alto a destra la card mostra un **menu a tendina con l'anno scolastico**, quando ce n'è
 più di uno:
 
-- **Automatico** segue l'anno in corso. Il nuovo anno parte il **1° settembre**: fino al
-  31 agosto vale l'anno iniziato a settembre precedente. Se quell'anno non è disponibile
-  si usa il più recente.
-- Gli anni offerti sono quelli delle istanze configurate più quelli che il registro elenca
-  per lo studente. Se il registro ne elenca uno solo, il menu propone l'anno in corso e
-  quello appena concluso.
-- La scelta resta nel browser. Nella pagina del menu laterale vale per tutti gli studenti.
+- **Automatico** è una scelta del menu della card (distinta da **Ultimo**, che è l'impostazione
+  dell'integrazione). Seleziona l'anno scolastico che comprende la data di oggi: il nuovo anno
+  parte il **1° settembre**, fino al 31 agosto vale quello iniziato il settembre precedente. Se
+  quell'anno non è presente nel menu si usa il più recente. La card non esamina i dati per
+  questa scelta, quindi all'inizio di un nuovo anno **Automatico** e **Ultimo** possono mostrare
+  anni diversi.
+- Gli anni supportati sono quelli che il registro elenca per lo studente, più quello che
+  precede il più recente. Il menu, il caricamento al momento, la configurazione e le opzioni
+  usano la stessa regola. Il menu mostra anche gli anni delle istanze già configurate.
+- La scelta resta nel browser ed è separata per ogni studente, anche nella pagina del menu
+  laterale. Se l'anno salvato non è disponibile per lo studente, la card usa **Automatico**.
 - Un anno che non ha un'istanza viene scaricato **al momento**, riusando il login già
   attivo, e tenuto in cache per 30 minuti: non servono altri accessi al registro. Il
   primo caricamento di un anno passato può richiedere qualche secondo.

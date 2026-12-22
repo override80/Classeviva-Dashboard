@@ -39,13 +39,22 @@ class FakeCoordinator:
         self.aggiornamenti += 1
 
 
-def _carica(istanze):
+def _carica(istanze, anni=None):
     """Run the real source of the service handler with stubs for Home Assistant."""
     sorgente = (_BASE / "__init__.py").read_text(encoding="utf-8")
     inizio = sorgente.index("    async def _scelte(call")
     fine = sorgente.index("    hass.services.async_register(", inizio)
     codice = textwrap.dedent(sorgente[inizio:fine])
+
+    async def coordinatore_anno(hass, entry_id, base, anno):
+        chiave = f"{entry_id}:{anno}"
+        if chiave not in (anni or {}):
+            raise HomeAssistantError("year not available")
+        return chiave, anni[chiave]
+
     spazio = {
+        "anno_effettivo": lambda coordinator: 2026,
+        "_coordinatore_anno": coordinatore_anno,
         "hass": object(),
         "_coordinatori": lambda hass: istanze,
         "HomeAssistantError": HomeAssistantError,
@@ -106,16 +115,79 @@ class NoticeboardEntryTests(unittest.TestCase):
         self.assertEqual(self.a.api.chiamate, [])
         self.assertEqual(self.b.api.chiamate, [])
 
+    def test_notice_with_loaded_text_is_marked_as_read(self):
+        self.a.data["noticeboard"][0]["text"] = "testo dal portale"
+        _chiama(self.servizio, pub_id="100", entry_id="a")
+        self.assertEqual(len(self.a.api.chiamate), 1)
+        self.assertTrue(self.a.data["noticeboard"][0]["readStatus"])
+        self.assertEqual(self.a.aggiornamenti, 1)
+
+    def test_uncertain_result_keeps_the_notice_unread(self):
+        for testo in ("", "testo dal portale"):
+            with self.subTest(testo=testo):
+                incerto = FakeCoordinator(None)
+                incerto.data["noticeboard"][0]["text"] = testo
+                with self.assertRaises(HomeAssistantError):
+                    _chiama(_carica({"a": incerto}), pub_id="100")
+                self.assertFalse(incerto.data["noticeboard"][0]["readStatus"])
+                self.assertEqual(incerto.data["noticeboard"][0]["text"], testo)
+                self.assertEqual(incerto.aggiornamenti, 0)
+
     def test_single_entry_needs_no_entry_id(self):
         servizio = _carica({"a": self.a})
         self.assertEqual(_chiama(servizio, pub_id="100")["testo"], "testo A")
 
 
+class NoticeboardYearTests(unittest.TestCase):
+    """Two entries and their past year all have a notice with the same ID."""
+
+    def setUp(self):
+        self.a = FakeCoordinator("testo A")
+        self.b = FakeCoordinator("testo B")
+        self.a_2025 = FakeCoordinator("testo A 2025")
+        self.b_2025 = FakeCoordinator("testo B 2025")
+        self.tutti = (self.a, self.b, self.a_2025, self.b_2025)
+        self.servizio = _carica(
+            {"a": self.a, "b": self.b}, {"a:2025": self.a_2025, "b:2025": self.b_2025}
+        )
+
+    def _letti(self):
+        return [c for c in self.tutti if c.api.chiamate]
+
+    def test_past_year_of_the_selected_entry_is_read(self):
+        esito = _chiama(self.servizio, pub_id="100", entry_id="b", anno=2025)
+        self.assertEqual(esito["testo"], "testo B 2025")
+        self.assertEqual(self._letti(), [self.b_2025])
+        self.assertTrue(self.b_2025.data["noticeboard"][0]["readStatus"])
+
+    def test_current_year_uses_the_configured_entry(self):
+        esito = _chiama(self.servizio, pub_id="100", entry_id="b", anno=2026)
+        self.assertEqual(esito["testo"], "testo B")
+        self.assertEqual(self._letti(), [self.b])
+
+    def test_invalid_target_is_an_error_without_fallback(self):
+        for dati in (
+            {"entry_id": "b:2025"},
+            {"entry_id": "x", "anno": 2025},
+            {"entry_id": "b", "anno": 2024},
+            {"anno": 2025},
+        ):
+            with self.subTest(dati=dati):
+                with self.assertRaises(HomeAssistantError):
+                    _chiama(self.servizio, pub_id="100", **dati)
+                self.assertEqual(self._letti(), [])
+
+
 class CardBindingTests(unittest.TestCase):
     def test_card_sends_the_entry_with_the_read_request(self):
         scheda = (_BASE / "www" / "cvv-dashboard-card.js").read_text(encoding="utf-8")
-        self.assertIn("entry_id: b.dataset.entry", scheda)
+        self.assertIn("pub_id: String(b.dataset.leggi), ...bersaglio", scheda)
         self.assertIn('data-entry="${this._esc(', scheda)
+
+    def test_read_service_accepts_the_year(self):
+        sorgente = (_BASE / "__init__.py").read_text(encoding="utf-8")
+        schema = sorgente[sorgente.index("SCHEMA_LEGGI = "):sorgente.index("SCHEMA_ISTANZA = ")]
+        self.assertIn('vol.Optional("anno")', schema)
 
     def test_noticeboard_attributes_carry_the_entry(self):
         sensore = (_BASE / "sensor.py").read_text(encoding="utf-8")

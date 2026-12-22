@@ -1,6 +1,10 @@
 # Viste e simboli
 
-CVV Dashboard usa etichette in italiano, come nella card. I simboli restano accanto alle etichette. Sotto 460 pixel la card mostra solo i simboli.
+CVV Dashboard usa etichette in italiano, come nella card. I simboli restano accanto alle etichette. Le schede cambiano con la larghezza della card, non della finestra:
+
+- Sopra 460 pixel ogni scheda mostra il simbolo e l'etichetta.
+- Da 301 a 460 pixel ogni scheda mostra il simbolo. Solo la scheda attiva mostra anche l'etichetta.
+- A 300 pixel e meno ogni scheda mostra solo il simbolo.
 
 ## Viste della card
 
@@ -9,12 +13,23 @@ CVV Dashboard usa etichette in italiano, come nella card. I simboli restano acca
 | ◎ | Medie | Media generale e risultati dei periodi. |
 | ▤ | Voti | Media generale, risultati per materia e voti recenti. Seleziona una materia per vedere i suoi voti. |
 | ✉ | Bacheca | Comunicazioni scolastiche, testo e allegati. Usa il filtro per mostrare le comunicazioni non lette. |
-| ▦ | Agenda | Eventi e note per data. Gli eventi partono da oggi e sono in ordine crescente di data e ora. |
+| ▦ | Agenda | Eventi e note per data, in ordine crescente di data e ora. L'[intervallo di date](#date-di-agenda-e-compiti) dipende dall'anno scolastico. |
 | ✎ | Annotazioni | Annotazioni dei docenti e note disciplinari. |
 | ★ | Scrutini | Pagelle e pagellini pubblicati. Puoi scaricarli dalla card. |
-| 📝 | Compiti | Compiti assegnati, per data. |
+| 📝 | Compiti | Compiti assegnati, per data, [da oggi in poi](#date-di-agenda-e-compiti). |
 | ⏱ | Assenze e Ritardi | Assenze, ritardi e uscite dell'anno, dalla più recente. Verde indica giustificata, rosso indica da giustificare. La vista è in sola lettura. |
-| ☎ | Colloqui | Slot di ricevimento dei docenti per oggi e i 27 giorni dopo. La vista è in sola lettura e per gli account genitore. Un colloquio prenotato mostra lo stato **Prenotato**. Apri la riga per vedere i dettagli che il registro restituisce, come docente, materia, data, orario, luogo e modalità. Un link di riunione e i messaggi compaiono solo se il registro li restituisce. |
+| ☎ | Colloqui | Slot di ricevimento dei docenti per oggi e i 27 giorni dopo. La vista è in sola lettura e per gli account genitore. Un colloquio prenotato mostra lo stato **Prenotato**. Apri la riga per vedere i dettagli che il registro restituisce, come docente, materia, data, orario, luogo e modalità. Un link di riunione e i messaggi compaiono solo se il registro li restituisce. Se la lettura non riesce, le righe salvate restano visibili con un avviso e sono segnate come non aggiornate. |
+
+## Date di Agenda e Compiti
+
+Le date dell'Agenda dipendono dall'anno scolastico che la card mostra. Un anno scolastico è concluso dopo il 31 agosto.
+
+| Anno scolastico | Agenda |
+|---|---|
+| In corso | Mostra le date da oggi in poi. Nasconde le date precedenti. |
+| Concluso | Mostra tutte le date disponibili di quell'anno, anche quelle prima di oggi. |
+
+Compiti ha una regola separata. Per ogni anno scolastico mostra solo i compiti con data di oggi o successiva. Per un anno concluso, Compiti mostra quindi **Nessun compito con scadenza da oggi in poi.** Per vedere i compiti precedenti di quell'anno, apri Agenda.
 
 ## Esempi
 
@@ -47,7 +62,7 @@ Il valore `vista` `combo` mostra tutte le viste disponibili. Il valore `note` ap
 | **Automatico** | Segue l'anno scolastico in corso. |
 | **Mostra nel menu laterale** | Aggiunge il pannello CVV Dashboard al menu laterale di Home Assistant. |
 
-Il selettore dell'anno compare quando è disponibile più di un anno. La scelta resta nel browser. Nel pannello studenti, vale per tutti gli studenti.
+Il selettore dell'anno compare quando è disponibile più di un anno. La scelta resta nel browser. Ogni studente ha una scelta separata.
 
 ## Avviso di aggiornamento HACS
 
@@ -61,7 +76,7 @@ Seleziona il simbolo per aprire la pagina Aggiornamenti di Home Assistant. Insta
 |---|---|---|
 | `vista` | `medie`, `voti`, `bacheca`, `agenda`, `note`, `scrutini`, `compiti`, `assenze`, `colloqui`, `combo` | `combo` |
 | `account` | Parte studente nell'ID dell'entità. La card usa solo i sensori con esattamente questa parte studente. | Account rilevato |
-| `anno_scolastico` | Un anno, per esempio `25/26` | Ultimo anno |
+| `anno_scolastico` | Un anno, per esempio `25/26` | Automatico. Se `selettore_anno` è `false`, l'ultimo anno dei sensori Voti. |
 | `titolo` | Testo dell'intestazione; un valore vuoto la nasconde | Nome dello studente |
 | `animazioni` | `true` o `false` | `true` |
 | `selettore_anno` | `true` o `false` | `true` |
@@ -89,9 +104,17 @@ massimo: 10
 
 ## Voti e comunicazioni
 
-I voti usano una scala di colore dal rosso al verde. Il testo della Bacheca è formattato per la visualizzazione. I link si aprono in una nuova scheda del browser. La card non esegue script contenuti in una comunicazione.
+I voti usano una scala di colore dal rosso al verde. Il testo della Bacheca è formattato per la visualizzazione. I link si aprono in una nuova scheda del browser. Una comunicazione breve mostra subito i link attivi. In una comunicazione lunga, selezionare **Leggi tutto** per usare i link. La card non esegue script contenuti in una comunicazione.
 
-Aprire una comunicazione con **Leggi tutto** la segna come letta nel registro ClasseViva. Aprire una pagella da questa card non registra la presa visione.
+La vista Bacheca ha tre azioni distinte per il testo delle comunicazioni:
+
+- **Carica testi** carica i testi mancanti. Non segna le comunicazioni come lette.
+- **Leggi tutto** espande un testo lungo nella card. Non cambia lo stato di lettura.
+- **Segna come letta** o **Apri (la segna come letta)** segna la comunicazione come letta nel registro ClasseViva.
+
+Una comunicazione non letta ha uno di questi due pulsanti di lettura. La card mostra **Segna come letta** quando ha il testo. Mostra **Apri (la segna come letta)** quando non ha il testo. Questo pulsante chiede anche il testo a ClasseViva.
+
+Aprire una pagella da questa card non registra la presa visione.
 
 ## Annotazioni da leggere
 

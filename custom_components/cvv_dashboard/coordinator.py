@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from datetime import timedelta
@@ -57,6 +58,17 @@ from .web import CvvDashboardWebApi, CvvDashboardWebError, chiave_titolo
 _LOGGER = logging.getLogger(__name__)
 
 
+def _rimuovi_timer_422(hass: HomeAssistant, retry_scope: str) -> None:
+    """Rimuove il timer 422 di una voce e il contenitore quando è vuoto."""
+    chiave = f"{DOMAIN}_primo_422"
+    timer = hass.data.get(chiave)
+    if not isinstance(timer, dict):
+        return
+    timer.pop(retry_scope, None)
+    if not timer:
+        hass.data.pop(chiave, None)
+
+
 class CvvDashboardCoordinator(DataUpdateCoordinator):
     """Coordina il download periodico dei dati da ClasseViva."""
 
@@ -68,6 +80,7 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         anno: int | None = None,
         condiviso: CvvDashboardCoordinator | None = None,
         server: str = BASE_HOST,
+        retry_scope: str | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -77,6 +90,8 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         )
         self.anno = anno
         self._condiviso = condiviso
+        # Identifica una voce Home Assistant senza usare credenziali nella chiave.
+        self._retry_scope = retry_scope or f"coordinator:{id(self)}"
         if condiviso is not None:
             server = condiviso.api.server
         self.api = CvvDashboardApi(
@@ -126,12 +141,19 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
                 self.api.copia_sessione_da(self._condiviso.api)
             try:
                 return await self._scarica_dati()
+            except ConfigEntryAuthFailed:
+                # Il coordinatore di un anno al volo non ha una voce: Home
+                # Assistant non avvia la riautenticazione da solo. La avvia la
+                # voce dell'istanza principale, che ignora le richieste doppie.
+                if self._condiviso is not None and self._condiviso.config_entry:
+                    self._condiviso.config_entry.async_start_reauth(self.hass)
+                raise
             finally:
                 if self._condiviso is not None and self.api.token:
                     self._condiviso.api.copia_sessione_da(self.api)
 
     def _primi_422(self) -> dict:
-        """Ora del primo 422 di ogni account.
+        """Ora del primo 422 per la voce Home Assistant.
 
         Sta in hass.data: se il primo aggiornamento fallisce, Home Assistant
         ricrea il coordinatore a ogni nuovo tentativo.
@@ -139,16 +161,18 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         return self.hass.data.setdefault(f"{DOMAIN}_primo_422", {})
 
     def _azzera_422(self) -> None:
-        self._primi_422().pop((self.api.server, self.api.credenziali[0]), None)
+        _rimuovi_timer_422(self.hass, self._retry_scope)
 
     def _rifiuto_persistente(self) -> bool:
         """True se il login risponde 422 da troppo tempo: va chiesta la password."""
         adesso = time.monotonic()
-        account = (self.api.server, self.api.credenziali[0])
-        if adesso - self._primi_422().setdefault(account, adesso) < TOLLERANZA_422:
+        primo_422 = self._primi_422().setdefault(self._retry_scope, adesso)
+        if adesso - primo_422 < TOLLERANZA_422:
             return False
-        # Dopo la riautenticazione si riparte da zero.
-        self._azzera_422()
+        # Dopo la riautenticazione si riparte da zero. Un anno al volo lascia la
+        # scadenza: la consuma l'istanza principale, o la ricarica della voce.
+        if self._condiviso is None:
+            self._azzera_422()
         return True
 
     async def _scarica_dati(self) -> dict:
@@ -161,15 +185,22 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
                 raise ConfigEntryAuthFailed(str(err)) from err
             raise UpdateFailed(f"{err} Riprovo piu' tardi.") from err
         except CvvDashboardAuthError as err:
+            # Un risultato diverso da 422 interrompe la sequenza dei rifiuti 422.
+            self._azzera_422()
             # Solo credenziali rifiutate: qui la riautenticazione ci sta, perche'
             # senza intervento dell'utente non si va avanti. Il token scaduto
             # NON passa di qui: lo gestisce api.py rifacendo il login da solo.
             self.api.token = None
             raise ConfigEntryAuthFailed(str(err)) from err
         except CvvDashboardApiError as err:
-            self._azzera_422()
+            # L'errore di un anno al volo non tocca il conteggio della voce.
+            if self._condiviso is None:
+                self._azzera_422()
             raise UpdateFailed(str(err)) from err
         except Exception as err:  # noqa: BLE001
+            # anche il timeout: il conteggio dei 422 riparte
+            if self._condiviso is None:
+                self._azzera_422()
             raise UpdateFailed(f"Errore imprevisto ClasseViva: {err}") from err
 
         self._azzera_422()
@@ -185,7 +216,13 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         # NB: i testi delle comunicazioni non lette NON si scaricano qui.
         # Vedi async_testi_bacheca: si prendono solo su richiesta esplicita.
         data["anno_dati"] = self._anno_dati(data) or (self.data or {}).get("anno_dati")
+        self._togli_altri_anni(data)
+        self._conserva_voti(data)
         self._conserva_precedenti(data)
+        # il sensore Voti senza voti deve dire comunque l'anno: la card lo usa per il menu
+        anno = data["anno_dati"]
+        if anno and not data.get("grades_year"):
+            data["grades_year"] = f"{anno}/{anno + 1}"
         return data
 
     # sezioni legate a un anno, con il campo che dice quale server ha risposto
@@ -223,9 +260,69 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
             return corrente
         return corrente if self.api.anno_con_dati == corrente else corrente - 1
 
+    # per ogni campo dell'anno, i valori di una sezione senza dati (il primo e' l'elenco)
+    _SEZIONI_VUOTE = (
+        ("grades_year", {
+            "voti": [], "grades": [], "medie_materia": [], "medie_periodo": {},
+            "periodi": {}, "media": None, "grades_year": None, "voti_fonte": "rest",
+        }),
+        ("agenda_anno", {
+            "agenda": [], "agenda_anno": None, "agenda_fonte": "rest", "agenda_stato": "errore",
+        }),
+        ("compiti_anno", {
+            "compiti": [], "compiti_anno": None, "compiti_fonte": None,
+            "compiti_stato": "errore",
+        }),
+        ("note_anno", {"note_web": [], "note_anno": None, "note_fonte": "rest"}),
+        ("scrutini_anno", {"scrutini": [], "scrutini_anno": None}),
+        ("assenze_anno", {"assenze": [], "assenze_anno": None, "assenze_stato": "errore"}),
+        ("didactics_anno", {"didactics": [], "didactics_anno": None}),
+        ("notes_anno", {"notes": [], "notes_anno": None}),
+    )
+
+    def _togli_altri_anni(self, data: dict) -> None:
+        """Toglie le sezioni che non sono dell'anno della scheda.
+
+        L'anno concluso resta disponibile nella card, scegliendolo dal menu. Un
+        elenco vuoto di un anno successivo resta: non porta dati di un altro anno.
+        """
+        anno_scheda = data.get("anno_dati")
+        if anno_scheda is None:
+            return
+        for campo, vuota in self._SEZIONI_VUOTE:
+            anno = parse_anno(data[campo]) if data.get(campo) else None
+            if anno is None or anno == anno_scheda:
+                continue
+            if anno < anno_scheda or data.get(next(iter(vuota))):
+                data.update(copy.deepcopy(vuota))
+
+    # i campi dei voti descrivono una sola lettura: si tengono o si cambiano insieme
+    _CAMPI_VOTI = tuple(_SEZIONI_VUOTE[0][1])
+
+    def _conserva_voti(self, data: dict) -> None:
+        """Dopo una lettura fallita tiene tutti i voti della lettura precedente.
+
+        Vale la lettura precedente del portale anche se il REST ha risposto. Senza
+        voti del portale, una risposta REST valida sostituisce i dati precedenti.
+        Un elenco vuoto ma valido del portale non fa tenere niente.
+        """
+        vecchi = self.data or {}
+        if not vecchi or data.get("voti_web_stato") == "ok":
+            return
+        # i voti di un altro anno scolastico non si portano in quello nuovo
+        if vecchi.get("anno_dati") not in (None, data.get("anno_dati")):
+            return
+        if not vecchi.get("voti") and data.get("grades_stato") == "ok":
+            return
+        for campo in self._CAMPI_VOTI:
+            if campo in vecchi:
+                data[campo] = vecchi[campo]
+            else:
+                data.pop(campo, None)
+        _LOGGER.debug("Voti non aggiornati: tengo la lettura precedente")
+
     # sezioni che possono restare vuote se una delle due fonti non risponde
     _SEZIONI = (
-        "voti", "medie_materia", "medie_periodo", "periodi", "media", "grades_year",
         "agenda", "compiti", "note_web", "scrutini", "noticeboard", "didactics", "notes",
         "colloqui", "assenze", "lezioni",
     )
@@ -244,7 +341,11 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         # i dati di un altro anno scolastico non si portano in quello nuovo
         altro_anno = vecchi.get("anno_dati") not in (None, data.get("anno_dati"))
         for chiave in self._SEZIONI:
-            if altro_anno and chiave not in self._SEZIONI_SENZA_ANNO:
+            if chiave == "lezioni":
+                # le lezioni hanno un anno proprio, che puo' differire da anno_dati
+                if vecchi.get("lezioni_anno") != data.get("lezioni_anno"):
+                    continue
+            elif altro_anno and chiave not in self._SEZIONI_SENZA_ANNO:
                 continue
             # i colloqui si tengono solo dopo una richiesta fallita: un elenco
             # vuoto ma valido significa che non ci sono piu' slot
@@ -267,6 +368,12 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
                 if chiave == "assenze":
                     # l'anno dell'elenco tenuto resta quello della lettura buona
                     data["assenze_anno"] = vecchi.get("assenze_anno")
+                elif chiave == "agenda":
+                    data["agenda_anno"] = vecchi.get("agenda_anno")
+                    data["agenda_fonte"] = vecchi.get("agenda_fonte")
+                elif chiave == "compiti":
+                    data["compiti_anno"] = vecchi.get("compiti_anno")
+                    data["compiti_fonte"] = vecchi.get("compiti_fonte")
                 _LOGGER.debug("Sezione '%s' non aggiornata: tengo il dato precedente", chiave)
 
     async def _aggiungi_note_web(self, data: dict) -> None:
@@ -315,9 +422,11 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
 
             # Manca il testo o la conferma: si controlla con una richiesta passiva.
             nuove = await self._rileggi_note(nota)
-            if stato_nota(self.data["note_web"], nuove, nota) == "letta":
+            stato = stato_nota(self.data["note_web"], nuove, nota)
+            if stato == "letta":
                 return self._pubblica_note(nuove, nota)
-            if esito == "ok":
+            # un elenco che la mostra ancora da leggere smentisce la conferma
+            if esito == "ok" and stato != "non_letta":
                 return self._segna_letta(nota, "")
             return {"esito": "incerta", "testo": ""}
 
@@ -384,6 +493,8 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("Lezioni non disponibili: %s", err)
             esito, voci = "errore", []
         data["lezioni_stato"] = esito
+        # le lezioni sono sempre del primo piano, anche quando anno_dati e' quello concluso
+        data["lezioni_anno"] = self.api.piani_anno()[0][1]
         data["lezioni"] = voci
 
     async def _aggiungi_scrutini_web(self, data: dict) -> None:
@@ -460,6 +571,7 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         """
         data.setdefault("voti_fonte", "rest")
         web = await self._chiedi_al_portale("voti", self.web.async_fetch_voti)
+        data["voti_web_stato"] = (web or {}).get("stato", "errore")
         if not web or not web.get("voti"):
             return
 
@@ -508,7 +620,7 @@ class CvvDashboardCoordinator(DataUpdateCoordinator):
         """
         data.setdefault("agenda_fonte", "rest")
         web = await self._chiedi_al_portale("agenda", self.web.async_fetch_agenda)
-        # "errore" only when no portal request answered; an empty answer is valid.
+        # "errore": a portal read failed and no events came. A valid empty list is "ok".
         data["agenda_stato"] = (web or {}).get("stato", "errore")
         if not web or not web.get("agenda"):
             return

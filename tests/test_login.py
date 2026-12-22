@@ -147,6 +147,20 @@ class PortfolioYearTests(unittest.TestCase):
                 self.assertEqual(client.anni_portfolio, [])
                 self.assertIsNone(client.prev_host)
 
+    def test_the_supported_years_are_the_portfolio_and_the_previous_year(self):
+        for anni, attesi in (
+            ((2026, 2025, 2024), [2026, 2025, 2024]),
+            ((2026, 2023), [2026, 2025, 2023]),
+            ((2026,), [2026, 2025]),
+            ((), []),
+        ):
+            with self.subTest(anni=anni):
+                client = self._risolvi((200, _portfolio(*anni)))
+                self.assertEqual(client.anni_disponibili(), attesi)
+                self.assertTrue(client.anno_supportato(None))
+                for anno in (2019, 2023, 2024, 2025, 2026, 2027):
+                    self.assertEqual(client.anno_supportato(anno), anno in attesi, anno)
+
     def test_plans_use_the_same_validated_year(self):
         client = self._risolvi((200, _portfolio(2025, 2150, 2026)))
         piani = client.piani_anno()
@@ -154,6 +168,25 @@ class PortfolioYearTests(unittest.TestCase):
         self.assertEqual(piani[1], (api.host_storico(client.server, 2025), 2025, True))
         vuoto = self._risolvi((500, None), client)
         self.assertEqual(vuoto.piani_anno(), [(client.server, None, False)])
+
+    def _fisso(self, anno, risposta):
+        client = api.CvvDashboardApi(None, "u", "p", anno)
+        return self._risolvi(risposta, client).piani_anno()
+
+    def test_fixed_year_uses_only_a_confirmed_server(self):
+        risposta = (200, _portfolio(2025, 2026))
+        server = const.BASE_HOST
+        self.assertEqual(self._fisso(2026, risposta), [(server, 2026, False)])
+        self.assertEqual(
+            self._fisso(2025, risposta), [(api.host_storico(server, 2025), 2025, True)]
+        )
+        self.assertEqual(self._fisso(2027, risposta), [])
+
+    def test_fixed_year_without_portfolio_has_no_server(self):
+        for risposta in ((500, None), (None, ""), (200, _portfolio())):
+            for anno in (2025, 2026, 2027):
+                with self.subTest(risposta=risposta, anno=anno):
+                    self.assertEqual(self._fisso(anno, risposta), [])
 
 
 class ErrorCodeTests(unittest.TestCase):
@@ -164,15 +197,26 @@ class ErrorCodeTests(unittest.TestCase):
             asyncio.run(client.login())
         return str(preso.exception)
 
-    def test_422_shows_only_the_cleaned_error_field(self):
+    def test_422_shows_only_a_known_safe_error_code(self):
         messaggio = self._messaggio({"error": "120:<b>WsAuth</b>", "message": "segreto"})
-        self.assertIn("422: 120:bWsAuth/b", messaggio)
+        self.assertEqual(messaggio, "Login non processabile (422: 120: WsAuth).")
         self.assertNotIn("segreto", messaggio)
 
-    def test_422_drops_an_error_that_repeats_the_credentials(self):
-        for errore in ("user g1234567x unknown", "bad password hunter2", 5, None):
+    def test_422_drops_unknown_or_private_remote_text(self):
+        for errore in (
+            "user g1234567x unknown",
+            "bad password hunter2",
+            "hunter\n2",
+            "OTP 482901",
+            "codice fiscale RSSMRA80A01H501U",
+            5,
+            None,
+        ):
             with self.subTest(errore=errore):
-                self.assertEqual(self._messaggio({"error": errore}), "Login non processabile (422).")
+                self.assertEqual(
+                    self._messaggio({"error": errore}),
+                    "Login non processabile (422).",
+                )
 
 
 class FlowTests(unittest.TestCase):
